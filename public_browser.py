@@ -313,7 +313,7 @@ class PublicBrowser:
         raise RuntimeError(f"临时 Guest 页面连接失败：{last_error}")
 
     def parse_douyin(self, source_url: str, page_url: str = "") -> ParseResult:
-        debug = ["已使用未登录的公开页面解析助手。"]
+        debug = ["已在后台启动隐藏渲染器（独立临时配置的 Edge，无可见窗口）读取公开页面。"]
         expected_id_match = re.search(r"/(?:note|video|slides)/(\d+)", page_url or source_url)
         expected_id = expected_id_match.group(1) if expected_id_match else ""
         expects_video = _is_video_page_url(page_url or source_url)

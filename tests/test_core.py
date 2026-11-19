@@ -45,6 +45,7 @@ from public_browser import (
     parse_douyin_share_fallback,
 )
 from core import ParseResult
+from app_logging import _edge_version as edge_diagnostic_version
 from app_logging import redact_text, runtime_diagnostics
 import desktop
 import parser_assistant
@@ -1854,6 +1855,41 @@ class PlatformSupportTests(unittest.TestCase):
     def test_windows_file_version_returns_empty_for_missing_paths(self):
         self.assertEqual(windows_file_version("C:////does-not-exist////msedge.exe"), "")
 
+
+
+    @unittest.skipUnless(sys.platform == "win32", "Edge is launched only through this Windows path")
+    def test_edge_diagnostic_never_starts_the_browser(self):
+        # ``msedge.exe --version`` means "open in the running session" on Windows
+        # and launches a full browser window when Edge is closed.
+        with (
+            patch("app_logging.windows_file_version", return_value="151.0.4129.59"),
+            patch("app_logging._command_version") as run,
+        ):
+            detail = edge_diagnostic_version(r"C://Edge//msedge.exe")
+        run.assert_not_called()
+        self.assertEqual(detail, "Microsoft Edge 151.0.4129.59")
+
+    @unittest.skipUnless(sys.platform == "win32", "Edge is launched only through this Windows path")
+    def test_edge_diagnostic_degrades_without_a_version_resource(self):
+        with (
+            patch("app_logging.windows_file_version", return_value=""),
+            patch("app_logging._command_version") as run,
+        ):
+            detail = edge_diagnostic_version(r"C://Edge//msedge.exe")
+        run.assert_not_called()
+        self.assertEqual(detail, "已安装")
+
+    def test_ffmpeg_discovery_prefers_the_vendor_mirror_in_source_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            mirror = Path(folder) / "vendor" / "ffmpeg"
+            binary_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+            (mirror / "bin").mkdir(parents=True)
+            (mirror / "bin" / binary_name).write_bytes(b"stub")
+            with (
+                patch("platform_support.__file__", str(Path(folder) / "platform_support.py")),
+                patch("platform_support.shutil.which", return_value=None),
+            ):
+                self.assertEqual(find_ffmpeg(), str(mirror / "bin" / binary_name))
 
 if __name__ == "__main__":
     unittest.main()

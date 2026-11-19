@@ -17,6 +17,7 @@
 param(
     [string]$PythonBin = '',
     [switch]$SkipTests,
+    [switch]$SkipFfmpeg,
     [switch]$UseLocalVendor
 )
 
@@ -98,6 +99,24 @@ New-Item -ItemType Directory -Path $RuntimeVendor, $StagingDist, $StagingWork -F
 
 & $PythonBin scripts/collect_release_licenses.py --output $ReleaseLicenses
 if ($LASTEXITCODE -ne 0) { throw '构建已停止：第三方许可收集失败。' }
+
+# 封面首帧需要解码器；默认下载固定版本并校验 SHA-256，失败只降级不阻断构建。
+$FfmpegBinary = Join-Path $Root 'vendor\ffmpeg\bin\ffmpeg.exe'
+if (-not $SkipFfmpeg -and -not (Test-Path $FfmpegBinary)) {
+    & $PythonBin scripts/fetch_windows_ffmpeg.py
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning 'ffmpeg 获取失败：本次构建不包含视频封面首帧能力。'
+    }
+}
+if (Test-Path $FfmpegBinary) {
+    $FfmpegLicense = Join-Path $Root 'vendor\ffmpeg\LICENSE.txt'
+    if (Test-Path $FfmpegLicense) {
+        Copy-Item -LiteralPath $FfmpegLicense -Destination (Join-Path $ReleaseLicenses 'ffmpeg-9.0.2-GPLv3-LICENSE.txt') -Force
+    }
+    Write-Output "bundling ffmpeg: $FfmpegBinary"
+} else {
+    Write-Warning '构建不包含 ffmpeg：无公开封面的视频不会生成首帧预览。'
+}
 
 & $PythonBin scripts/windows_version_file.py --output $VersionFile
 if ($LASTEXITCODE -ne 0) { throw '构建已停止：Windows 版本资源生成失败。' }

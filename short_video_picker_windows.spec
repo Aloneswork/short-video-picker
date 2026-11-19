@@ -36,6 +36,12 @@ DATAS = [
     (str(ROOT / "assets" / "app-icon.png"), "assets"),
 ]
 DATAS += collect_data_files("webview", subdir="js")
+# Video covers need a decoder; the build script ships a pinned ffmpeg.exe so a
+# machine without ffmpeg still gets first-frame previews.
+FFMPEG_BINARY = ROOT / "vendor" / "ffmpeg" / "bin" / "ffmpeg.exe"
+if FFMPEG_BINARY.is_file():
+    DATAS.append((str(FFMPEG_BINARY), "bin"))
+
 
 # pywebview loads its GUI backend through importlib at runtime, so the
 # WinForms/WebView2 backend and the .NET bridge must be listed explicitly.

@@ -47,8 +47,17 @@ def _runtime_probe(destination: str = "") -> int:
 
 def _loopback_probe(destination: str) -> int:
     """Exercise the packaged preview cache over a real tokenized loopback URL."""
+    import shutil
+    import tempfile
+
+    import preview_cache
     from preview_cache import PreviewServer, cache_preview
 
+    # A build probe must not leave a fake entry in the user's real thumbnail
+    # cache, so redirect the cache to a throw-away directory for this run.
+    probe_dir = Path(tempfile.mkdtemp(prefix="short-video-picker-probe-"))
+    original_cache = preview_cache.PREVIEW_CACHE_DIR
+    preview_cache.PREVIEW_CACHE_DIR = probe_dir
     server = PreviewServer()
     try:
         server.start()
@@ -64,6 +73,8 @@ def _loopback_probe(destination: str) -> int:
         }
     finally:
         server.close()
+        preview_cache.PREVIEW_CACHE_DIR = original_cache
+        shutil.rmtree(probe_dir, ignore_errors=True)
     Path(destination).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return 0 if all((result["ok"], result["loopback"], result["tokenized"])) else 1
 

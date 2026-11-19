@@ -95,6 +95,12 @@ def main() -> int:
     if not any(payload.glob("python3*.dll")):
         raise SystemExit("构建产物中没有检测到内置 Python 运行时。")
 
+    ffmpeg_binary = payload / "bin" / "ffmpeg.exe"
+    if ffmpeg_binary.is_file():
+        # A release that ships the decoder must also see it at runtime; a
+        # missing ffmpeg here is exactly the "no covers" regression.
+        assert checks["ffmpeg"]["ok"] is True, f"内置 ffmpeg 未被识别：{checks['ffmpeg']['detail']}"
+
     warnings = runtime.get("warning_count", 0)
     print(f"构建校验通过：{executable}")
     print(f"运行时：Python {runtime['python']} · {runtime['architecture']} · 警告 {warnings} 项")

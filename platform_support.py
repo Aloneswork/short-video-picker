@@ -224,6 +224,10 @@ def bundled_binary(name: str) -> str:
     if frozen_root:
         roots.append(Path(frozen_root))
     roots.append(Path(sys.executable).resolve().parent)
+    if not frozen_root:
+        # A source run can use the vendor mirror that the Windows build script
+        # populates (``vendor/ffmpeg/bin/ffmpeg.exe``).
+        roots.append(Path(__file__).resolve().parent / "vendor" / "ffmpeg")
     for root in roots:
         for candidate in (root / "bin" / name, root / name):
             if candidate.is_file():

@@ -11,7 +11,7 @@
   </p>
 </div>
 
-当前发行版：**v2.9.0（Build 33）**。应用默认在本机处理输入、历史、缩略图和下载任务，不需要登录抖音，也不会导入浏览器 Cookie。只有用户主动开启“第三方主页”模式时，公开主页链接才会发送给 XiaoT API。
+当前发行版：**v2.9.0（Build 34）**。应用默认在本机处理输入、历史、缩略图和下载任务，不需要登录抖音，也不会导入浏览器 Cookie。只有用户主动开启“第三方主页”模式时，公开主页链接才会发送给 XiaoT API。
 
 ![主界面：粘贴公开抖音分享内容并解析](assets/screenshots/main-window.png)
 
@@ -43,8 +43,8 @@ macOS 产物由同一份源码构建（见“构建自包含应用”），本�
 运行前请确认系统具备以下组件（Windows 11 默认自带）：
 
 - **Microsoft Edge WebView2 Runtime**：界面渲染必需。缺失时程序会直接报错，可从微软官网安装 Evergreen Runtime。
-- **Microsoft Edge**：复杂作品页面的可选兜底。没有 Edge 时仍会尝试官方公开分享页，但覆盖率下降。
-- **ffmpeg**：可选。仅用于没有公开封面时的视频首帧预览。
+- **Microsoft Edge**：解析公开作品页时的渲染器。绝大多数作品页必须由真实浏览器渲染才能拿到媒体地址，纯 HTTP 只能覆盖少数场景。
+- **ffmpeg**：已内置在压缩包的 `_internal\bin\ffmpeg.exe`（约 100 MB，压缩包因此约 60 MB），用于没有公开封面时的视频首帧预览。不需要另外安装。
 
 当前 Windows 包没有代码签名证书，首次运行可能触发 SmartScreen 提示。请核对文件来源后选择“更多信息 → 仍要运行”，不要关闭系统级安全保护。下载后可以校验 SHA-256：
 
@@ -75,7 +75,7 @@ macOS 产物仍由同一份源码构建，构建脚本和平台绑定都没有�
 
 - **平台 WebView**：macOS 使用系统 WebKit（PyObjC）；Windows 使用 Edge WebView2（pythonnet + WinForms）。界面和缩略图缓存服务都只绑定随机端口的 `127.0.0.1`，不向局域网或公网开放。
 - **Microsoft Edge**：解析器会启动一个独立、无头、临时用户目录的 Edge，通过 CDP 读取已渲染的公开页面。刻意不回退到 Google Chrome，避免接管用户日常浏览器配置。
-- **ffmpeg**：缺失不会阻止媒体解析和保存，但无公开封面的视频预览可能为空。Windows 构建会优先使用 `bin\ffmpeg.exe`（若随包提供），其次使用 `PATH`。
+- **ffmpeg**：Windows 包已内置（`_internal\bin\ffmpeg.exe`），运行时优先使用它；缺失不会阻止媒体解析和保存，但无公开封面的视频预览会为空。macOS 包不内置，使用系统 `PATH` 或 Homebrew 中的 ffmpeg。
 - **Pillow**：已经随应用打包，不依赖系统图像工具。
 
 ## 数据与隐私
@@ -143,7 +143,9 @@ macOS（输出 `dist.nosync/视频资源整理.app` 与对应 ZIP）：
 PYTHON_BIN="$PWD/.venv/bin/python" ./build_macos_app.sh
 ```
 
-Windows 构建脚本会依次执行：工具链与架构校验 → 测试 → 发行元数据校验 → 源码洁净度检查 → 第三方许可收集 → PyInstaller 打包 → 打包产物自检（`--runtime-probe`、`--loopback-probe`、`--parser-assistant` 真实往返）→ 生成 ZIP 与 SHA-256。`vendor/` 只是本机可选依赖镜像，不会上传 GitHub；只有显式传入 `-UseLocalVendor`（macOS 为 `USE_LOCAL_VENDOR=1`）才会读取。版本号、Build 和公共上限以 `version.json` 为单一来源。
+Windows 构建脚本会依次执行：工具链与架构校验 → 测试 → 发行元数据校验 → 源码洁净度检查 → 第三方许可收集 → ffmpeg 获取与校验 → PyInstaller 打包 → 打包产物自检（`--runtime-probe`、`--loopback-probe`、`--parser-assistant` 真实往返）→ 生成 ZIP 与 SHA-256。`vendor/` 只是本机可选依赖镜像，不会上传 GitHub；只有显式传入 `-UseLocalVendor`（macOS 为 `USE_LOCAL_VENDOR=1`）才会读取。版本号、Build 和公共上限以 `version.json` 为单一来源。
+
+ffmpeg 由 `scripts/fetch_windows_ffmpeg.py` 下载并校验 SHA-256，缓存在 `vendor/ffmpeg/`（不入库）。不想内置 GPL 版 ffmpeg 时用 `build_windows_app.cmd -SkipFfmpeg`，此时需用户自行安装 ffmpeg 才能生成封面。
 
 完整开发约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

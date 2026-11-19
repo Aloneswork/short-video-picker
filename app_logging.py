@@ -26,6 +26,7 @@ from platform_support import (
     find_ffmpeg,
     log_dir,
     webview2_version,
+    windows_file_version,
 )
 
 
@@ -124,6 +125,21 @@ def _command_version(command: list[str]) -> str:
     return output.splitlines()[0][:200] if output else ""
 
 
+def _edge_version(edge: str) -> str:
+    """Describe the installed Edge without ever starting it.
+
+    ``msedge.exe --version`` is a macOS/Linux habit.  On Windows the same call
+    means "open this URL in the running Edge session" — it prints
+    「正在现有浏览器会话中打开。」and, when Edge is not running, launches a full
+    browser window.  A diagnostic must not have side effects, so read the file
+    version resource instead.
+    """
+    if IS_WINDOWS:
+        version = windows_file_version(edge)
+        return f"Microsoft Edge {version}" if version else "已安装"
+    return _command_version([edge, "--version"])
+
+
 def _webview_check() -> tuple[bool, str, str]:
     """Return ``(ok, detail, guidance)`` for the platform WebView runtime."""
     if IS_WINDOWS:
@@ -185,7 +201,7 @@ def runtime_diagnostics() -> dict[str, object]:
         "Microsoft Edge",
         edge_ok,
         "warning" if not edge_ok else "ok",
-        _command_version([edge, "--version"]) if edge_ok else "未安装",
+        _edge_version(edge) if edge_ok else "未安装",
         "复杂作品只能使用公开分享页兜底；安装 Edge 后可提高解析覆盖率。" if not edge_ok else "",
     )
 
