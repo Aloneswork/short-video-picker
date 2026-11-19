@@ -51,6 +51,15 @@ import parser_assistant
 import preview_cache
 from preview_cache import PreviewServer, cache_preview
 from desktop import APP_BUILD, APP_VERSION, HISTORY_LIMIT, PickerApi, _prepare_close
+from platform_support import (
+    app_data_dir,
+    cache_dir,
+    child_environment,
+    find_ffmpeg,
+    log_dir,
+    read_clipboard_text,
+    windows_file_version,
+)
 
 
 class CoreTests(unittest.TestCase):
@@ -1031,13 +1040,44 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(_is_story_detail({"story_ttl": 3600}))
         self.assertFalse(_is_story_detail({"is_story": 0, "story_ttl": 0, "aweme_type": 0}))
 
-    def test_native_clipboard_bridge_returns_pbpaste_text(self):
-        completed = unittest.mock.Mock(returncode=0, stdout="分享链接 https://v.douyin.com/example/")
-        with patch("desktop.subprocess.run", return_value=completed) as run:
+    def test_clipboard_bridge_delegates_to_the_platform_reader(self):
+        with patch(
+            "desktop.read_clipboard_text",
+            return_value=(True, "分享链接 https://v.douyin.com/example/", ""),
+        ) as reader:
             result = PickerApi().clipboard_text()
         self.assertTrue(result["ok"])
         self.assertIn("v.douyin.com", result["text"])
+        reader.assert_called_once_with()
+
+    def test_clipboard_bridge_reports_reader_failures(self):
+        with patch("desktop.read_clipboard_text", return_value=(False, "", "剪贴板被占用")):
+            result = PickerApi().clipboard_text()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["text"], "")
+        self.assertIn("剪贴板", result["message"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "pbpaste exists only on macOS")
+    def test_native_clipboard_bridge_returns_pbpaste_text(self):
+        completed = unittest.mock.Mock(returncode=0, stdout="分享链接 https://v.douyin.com/example/")
+        with patch("platform_support.subprocess.run", return_value=completed) as run:
+            ok, text, _message = read_clipboard_text()
+        self.assertTrue(ok)
+        self.assertIn("v.douyin.com", text)
         self.assertEqual(run.call_args.args[0], ["/usr/bin/pbpaste"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 clipboard API exists only on Windows")
+    def test_windows_clipboard_reader_handles_a_locked_clipboard(self):
+        with (
+            patch("platform_support.IS_WINDOWS", True),
+            patch("platform_support.ctypes.windll", create=True) as windll,
+            patch("platform_support.time.sleep", return_value=None),
+        ):
+            windll.user32.OpenClipboard.return_value = 0
+            ok, text, message = read_clipboard_text()
+        self.assertFalse(ok)
+        self.assertEqual(text, "")
+        self.assertIn("剪贴板", message)
 
     def test_empty_input_returns_stable_error_code(self):
         result = PickerApi().start_parse("没有链接")
@@ -1237,9 +1277,10 @@ class CoreTests(unittest.TestCase):
         result = runtime_diagnostics()
         self.assertEqual(result["version"], APP_VERSION)
         self.assertEqual(result["build"], APP_BUILD)
+        webview_name = "Windows WebView2" if sys.platform == "win32" else "macOS WebView"
         self.assertEqual(
             {entry["name"] for entry in result["checks"]},
-            {"内置 Python", "Pillow", "macOS WebView", "Microsoft Edge", "ffmpeg"},
+            {"内置 Python", "Pillow", webview_name, "Microsoft Edge", "ffmpeg"},
         )
         self.assertTrue(all({"ok", "level", "detail", "guidance"} <= set(entry) for entry in result["checks"]))
 
@@ -1298,7 +1339,10 @@ class CoreTests(unittest.TestCase):
         with patch("parser_assistant.signal.signal") as install:
             parser_assistant._install_termination_cleanup()
         installed = [call.args[0] for call in install.call_args_list]
-        self.assertEqual(installed, [__import__("signal").SIGTERM, __import__("signal").SIGINT])
+        expected = [__import__("signal").SIGTERM, __import__("signal").SIGINT]
+        if sys.platform == "win32":
+            expected.append(__import__("signal").SIGBREAK)
+        self.assertEqual(installed, expected)
 
     def test_parser_cleans_candidate_when_terminated_during_browser_start(self):
         instances = []
@@ -1326,6 +1370,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(len(instances), 1)
         self.assertTrue(instances[0].closed)
 
+    @unittest.skipUnless(sys.platform == "darwin", "reads the macOS bundle Info.plist")
     def test_browser_user_agent_uses_installed_version(self):
         with (
             patch("public_browser.Path.open", unittest.mock.mock_open(read_data=b"not-a-plist")),
@@ -1511,6 +1556,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual([option["url"] for option in items[0].quality_options], [high, low])
         self.assertEqual(items[0].quality_label, "1080p")
 
+    @unittest.skipUnless(sys.platform == "darwin", "Homebrew paths exist only on macOS")
     def test_finder_launch_can_find_homebrew_ffmpeg(self):
         with (
             patch("public_browser.shutil.which", return_value=None),
@@ -1713,16 +1759,23 @@ class CoreTests(unittest.TestCase):
 
         self.assertEqual(request_json.call_count, 3)
         command = popen.call_args.args[0]
-        for option in (
-            "--headless",
-            "--guest",
-            "--no-startup-window",
-            "--disable-sync",
-            "--disable-background-mode",
-            "--use-mock-keychain",
-        ):
-            self.assertIn(option, command)
-        self.assertNotIn("--headless=new", command)
+        if sys.platform == "win32":
+            # Windows uses the new headless mode and drops macOS-only hardening.
+            for option in ("--headless=new", "--disable-sync", "--disable-background-mode"):
+                self.assertIn(option, command)
+            self.assertNotIn("--guest", command)
+            self.assertNotIn("--use-mock-keychain", command)
+        else:
+            for option in (
+                "--headless",
+                "--guest",
+                "--no-startup-window",
+                "--disable-sync",
+                "--disable-background-mode",
+                "--use-mock-keychain",
+            ):
+                self.assertIn(option, command)
+            self.assertNotIn("--headless=new", command)
         disabled_features = next(
             option for option in command if option.startswith("--disable-features=")
         )
@@ -1731,6 +1784,75 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(command[-1], "about:blank")
         browser.close()
         self.assertFalse(browser.profile.exists())
+
+
+
+class PlatformSupportTests(unittest.TestCase):
+    """The Windows port must not inherit macOS-only assumptions."""
+
+    def test_per_user_directories_follow_platform_conventions(self):
+        data = app_data_dir()
+        for path in (data, log_dir(), cache_dir()):
+            self.assertIn("视频资源整理", str(path))
+        if sys.platform == "win32":
+            self.assertIn("AppData", str(data))
+            self.assertIn("AppData", str(log_dir()))
+            self.assertEqual(data.parent.name, "Local")
+        elif sys.platform == "darwin":
+            self.assertEqual(data, Path.home() / "Library" / "Application Support" / "视频资源整理")
+            self.assertEqual(log_dir(), Path.home() / "Library" / "Logs" / "视频资源整理")
+
+    def test_helper_processes_are_forced_to_utf8(self):
+        environment = child_environment()
+        self.assertEqual(environment["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(environment["PYTHONUTF8"], "1")
+
+    def test_bundled_ffmpeg_wins_over_path_lookup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder)
+            binary_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+            (bundle / "bin").mkdir()
+            bundled = bundle / "bin" / binary_name
+            bundled.write_bytes(b"stub")
+            with (
+                patch("platform_support.sys._MEIPASS", str(bundle), create=True),
+                patch("platform_support.shutil.which", return_value="/usr/bin/ffmpeg"),
+            ):
+                self.assertEqual(find_ffmpeg(), str(bundled))
+
+    def test_download_folder_rejects_a_bare_volume_root(self):
+        root = "C:////" if sys.platform == "win32" else "/"
+        with self.assertRaisesRegex(ValueError, "磁盘根目录|系统根目录"):
+            PickerApi._validated_folder(root)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows drive paths")
+    def test_download_folder_accepts_a_nested_drive_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(
+                PickerApi._validated_folder(folder),
+                str(Path(folder).resolve()),
+            )
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Edge layout")
+    def test_browser_user_agent_reads_the_windows_version_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            version_dir = Path(folder) / "Application" / "151.0.4129.59"
+            version_dir.mkdir(parents=True)
+            executable = version_dir / "msedge.exe"
+            executable.write_bytes(b"stub")
+            with patch("public_browser.windows_file_version", return_value=""):
+                user_agent = _browser_user_agent(str(executable))
+        self.assertIn("Chrome/151.0.4129.59", user_agent)
+        self.assertIn("Windows NT 10.0", user_agent)
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 version resources")
+    def test_windows_file_version_reads_the_executable_resource(self):
+        version = windows_file_version(sys.executable)
+        self.assertRegex(version, r"^\d+\.\d+\.\d+\.\d+$")
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 version resources")
+    def test_windows_file_version_returns_empty_for_missing_paths(self):
+        self.assertEqual(windows_file_version("C:////does-not-exist////msedge.exe"), "")
 
 
 if __name__ == "__main__":

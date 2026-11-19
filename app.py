@@ -17,6 +17,18 @@ def _restore_standard_streams() -> None:
         except OSError:
             continue
         setattr(sys, name, stream)
+    # The streaming JSON protocol between the shell and this helper is UTF-8 on
+    # every platform. Windows would otherwise answer in the ANSI code page and
+    # corrupt Chinese titles for any caller that pipes the output.
+    for name in ("stdin", "stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
 
 
 def _runtime_probe(destination: str = "") -> int:

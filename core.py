@@ -15,13 +15,18 @@ from urllib.parse import unquote, urljoin, urlparse, urlunparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from app_logging import configure_logging
+from platform_support import IS_MACOS, IS_WINDOWS
 
 
 LOGGER = configure_logging("core")
 
 
+# The public share pages serve the same payload to desktop browsers. Matching
+# the host platform keeps the request consistent with the renderer that fetches
+# the page on this machine.
+_UA_PLATFORM = "Windows NT 10.0; Win64; x64" if IS_WINDOWS else "Macintosh; Intel Mac OS X 10_15_7"
 APP_UA = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    f"Mozilla/5.0 ({_UA_PLATFORM}) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/126.0.0.0 Safari/537.36"
 )
@@ -1048,8 +1053,9 @@ def _safe_download_filename(item: MediaItem) -> str:
 def _save_image_as_jpeg(data: bytes, path: str, source_url: str) -> None:
     """Save image bytes as JPEG, including on Python installs without Pillow.
 
-    `sips` is shipped with macOS, so it is a reliable fallback for the desktop
-    app when Finder launches a different Python runtime from the developer's.
+    Pillow ships with both release bundles; the native fallback only covers a
+    developer running the sources with a system Python.  macOS has ``sips``,
+    Windows has .NET ``System.Drawing`` through PowerShell.
     """
     try:
         from PIL import Image
@@ -1064,25 +1070,47 @@ def _save_image_as_jpeg(data: bytes, path: str, source_url: str) -> None:
             image = image.convert("RGB")
         image.save(path, format="JPEG", quality=95, subsampling=0, optimize=True)
         return
-    except Exception as pillow_error:  # noqa: BLE001 - use macOS fallback below.
-        suffix = os.path.splitext(urlparse(source_url).path)[1] or ".image"
-        temp_path = ""
-        try:
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp:
-                temp.write(data)
-                temp_path = temp.name
+    except Exception as pillow_error:  # noqa: BLE001 - use the platform fallback below.
+        _convert_image_with_native_tool(data, path, source_url, pillow_error)
+
+
+def _convert_image_with_native_tool(data: bytes, path: str, source_url: str, pillow_error: Exception) -> None:
+    """Convert an image with the platform's own tooling when Pillow fails."""
+    suffix = os.path.splitext(urlparse(source_url).path)[1] or ".image"
+    temp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp:
+            temp.write(data)
+            temp_path = temp.name
+        if IS_MACOS:
             completed = subprocess.run(
                 ["/usr/bin/sips", "-s", "format", "jpeg", temp_path, "--out", path],
                 text=True,
                 capture_output=True,
                 timeout=30,
             )
-            if completed.returncode != 0:
-                message = completed.stderr.strip() or completed.stdout.strip() or str(pillow_error)
-                raise RuntimeError(f"图片转换为 JPG 失败：{message}")
-        finally:
-            if temp_path:
-                try:
-                    os.unlink(temp_path)
-                except FileNotFoundError:
-                    pass
+        elif IS_WINDOWS:
+            script = (
+                "Add-Type -AssemblyName System.Drawing;"
+                f"$image=[System.Drawing.Image]::FromFile('{temp_path}');"
+                f"$image.Save('{path}',[System.Drawing.Imaging.ImageFormat]::Jpeg);"
+                "$image.Dispose()"
+            )
+            completed = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                text=True,
+                capture_output=True,
+                timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            raise RuntimeError(f"图片转换为 JPG 失败：{pillow_error}")
+        if completed.returncode != 0:
+            message = completed.stderr.strip() or completed.stdout.strip() or str(pillow_error)
+            raise RuntimeError(f"图片转换为 JPG 失败：{message}")
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass

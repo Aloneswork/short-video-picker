@@ -68,6 +68,10 @@ def _install_termination_cleanup() -> None:
 
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGINT, terminate)
+    if sys.platform == "win32":
+        # A console close or CTRL_BREAK is the only graceful stop Windows can
+        # deliver; SIGTERM arrives as a hard terminate there.
+        signal.signal(signal.SIGBREAK, terminate)
 
 
 def _is_direct_douyin_work_url(link: str) -> bool:

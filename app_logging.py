@@ -4,27 +4,36 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import locale
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import platform
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 from urllib.parse import urlparse
 import zipfile
 
-from app_config import APP_BUILD, APP_VERSION, resource_dir
+from app_config import APP_BUILD, APP_VERSION
+from platform_support import (
+    IS_WINDOWS,
+    app_data_dir,
+    cache_dir,
+    edge_candidates,
+    find_ffmpeg,
+    log_dir,
+    webview2_version,
+)
 
 
-APP_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "视频资源整理"
-LOG_DIR = Path.home() / "Library" / "Logs" / "视频资源整理"
+APP_SUPPORT_DIR = app_data_dir()
+LOG_DIR = log_dir()
 LOG_PATH = LOG_DIR / "app.log"
 ACTIVE_LOG_PATH = LOG_PATH
-CACHE_DIR = Path.home() / "Library" / "Caches" / "视频资源整理"
+CACHE_DIR = cache_dir()
 PREVIEW_CACHE_DIR = CACHE_DIR / "previews"
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
@@ -87,25 +96,55 @@ def configure_logging(component: str = "desktop") -> logging.Logger:
     return child
 
 
+def _decode_tool_output(data: bytes) -> str:
+    """Decode localized CLI output without guessing a single code page.
+
+    Windows tools answer in the OEM/ANSI code page, macOS tools in UTF-8, and a
+    few builds emit mixed encodings; diagnostics must never crash on that.
+    """
+    if not data:
+        return ""
+    encodings = ["utf-8"]
+    if IS_WINDOWS:
+        encodings.extend(["mbcs", locale.getpreferredencoding(False)])
+    for encoding in encodings:
+        try:
+            return data.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
 def _command_version(command: list[str]) -> str:
     try:
-        completed = subprocess.run(command, text=True, capture_output=True, timeout=4)
+        completed = subprocess.run(command, capture_output=True, timeout=4)
     except (OSError, subprocess.SubprocessError):
         return ""
-    output = completed.stdout.strip() or completed.stderr.strip()
+    output = _decode_tool_output(completed.stdout).strip() or _decode_tool_output(completed.stderr).strip()
     return output.splitlines()[0][:200] if output else ""
 
 
-def _bundled_ffmpeg_path() -> str:
-    roots = [resource_dir()]
-    if getattr(sys, "_MEIPASS", ""):
-        roots.append(Path(sys._MEIPASS))
-    roots.append(Path(sys.executable).resolve().parent)
-    for root in roots:
-        for candidate in (root / "bin" / "ffmpeg", root / "ffmpeg"):
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-    return ""
+def _webview_check() -> tuple[bool, str, str]:
+    """Return ``(ok, detail, guidance)`` for the platform WebView runtime."""
+    if IS_WINDOWS:
+        runtime = webview2_version()
+        try:
+            import webview  # noqa: F401
+            from webview.platforms import winforms  # noqa: F401
+
+            detail = f"WebView2 {runtime or '未知版本'} · pywebview 可用"
+            if not runtime:
+                return False, "未检测到 Edge WebView2 Runtime", "请安装 Microsoft Edge WebView2 Runtime 后重新打开程序。"
+            return True, detail, ""
+        except Exception as exc:  # noqa: BLE001 - diagnostic boundary.
+            return False, type(exc).__name__, "桌面界面运行时损坏或缺少 WebView2，请重新安装应用。"
+    try:
+        import AppKit  # noqa: F401
+        import webview  # noqa: F401
+
+        return True, "PyObjC/pywebview 可用", ""
+    except Exception as exc:  # noqa: BLE001
+        return False, type(exc).__name__, "桌面界面运行时损坏，请重新安装应用。"
 
 
 def runtime_diagnostics() -> dict[str, object]:
@@ -131,16 +170,17 @@ def runtime_diagnostics() -> dict[str, object]:
     except Exception as exc:  # noqa: BLE001 - diagnostic boundary.
         add("Pillow", False, "error", type(exc).__name__, "图片预览与 JPG 转换不可用，请重新安装应用。")
 
-    try:
-        import AppKit  # noqa: F401
-        import webview  # noqa: F401
+    webview_ok, webview_detail, webview_guidance = _webview_check()
+    add(
+        "Windows WebView2" if IS_WINDOWS else "macOS WebView",
+        webview_ok,
+        "ok" if webview_ok else "error",
+        webview_detail,
+        webview_guidance,
+    )
 
-        add("macOS WebView", True, "ok", "PyObjC/pywebview 可用")
-    except Exception as exc:  # noqa: BLE001
-        add("macOS WebView", False, "error", type(exc).__name__, "桌面界面运行时损坏，请重新安装应用。")
-
-    edge = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
-    edge_ok = os.path.isfile(edge) and os.access(edge, os.X_OK)
+    edge = next((path for path in edge_candidates() if os.path.isfile(path)), "")
+    edge_ok = bool(edge) and os.access(edge, os.X_OK)
     add(
         "Microsoft Edge",
         edge_ok,
@@ -149,16 +189,7 @@ def runtime_diagnostics() -> dict[str, object]:
         "复杂作品只能使用公开分享页兜底；安装 Edge 后可提高解析覆盖率。" if not edge_ok else "",
     )
 
-    ffmpeg = _bundled_ffmpeg_path() or shutil.which("ffmpeg") or ""
-    if not ffmpeg:
-        ffmpeg = next(
-            (
-                candidate
-                for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg")
-                if os.path.isfile(candidate) and os.access(candidate, os.X_OK)
-            ),
-            "",
-        )
+    ffmpeg = find_ffmpeg()
     ffmpeg_ok = bool(ffmpeg and os.path.isfile(ffmpeg))
     add(
         "ffmpeg",

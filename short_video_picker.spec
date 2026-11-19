@@ -27,6 +27,7 @@ DATAS = [
     (str(ROOT / "THIRD_PARTY_NOTICES.md"), "."),
     (str(RELEASE_LICENSES), "THIRD_PARTY_LICENSES"),
     (str(ROOT / "assets" / "AppIcon.icns"), "assets"),
+    (str(ROOT / "assets" / "app-icon.png"), "assets"),
     (str(ROOT / "assets" / "app-icon-macos.png"), "assets"),
 ]
 DATAS += collect_data_files("webview", subdir="js")

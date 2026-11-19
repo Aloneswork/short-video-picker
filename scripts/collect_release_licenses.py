@@ -19,15 +19,21 @@ PACKAGE_GROUPS = {
     "websocket-client": ["websocket-client"],
     "Bottle": ["bottle"],
     "typing-extensions": ["typing-extensions"],
-    "PyObjC": [
+}
+# pywebview binds a different native stack per platform; only the group that
+# is actually installed in this build environment can ship a license text.
+if sys.platform == "win32":
+    PACKAGE_GROUPS["pythonnet"] = ["pythonnet"]
+    PACKAGE_GROUPS["clr-loader"] = ["clr-loader"]
+else:
+    PACKAGE_GROUPS["PyObjC"] = [
         "pyobjc-core",
         "pyobjc-framework-Cocoa",
         "pyobjc-framework-Quartz",
         "pyobjc-framework-Security",
         "pyobjc-framework-WebKit",
         "pyobjc-framework-UniformTypeIdentifiers",
-    ],
-}
+    ]
 HOMEBREW_RUNTIME_LICENSES = {
     "mpdecimal": ["COPYRIGHT.txt"],
     "openssl@3": ["LICENSE.txt"],

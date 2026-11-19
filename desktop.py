@@ -1,13 +1,15 @@
 """Native WebView desktop shell for Short Video Picker.
 
-The interface is local HTML/CSS rendered by macOS WebKit. Parsing and downloads
-remain in Python. Pywebview and the preview cache use loopback-only HTTP servers
-with no externally reachable listener.
+The interface is local HTML/CSS rendered by the platform WebView (WebKit on
+macOS, WebView2 on Windows). Parsing and downloads remain in Python. Pywebview
+and the preview cache use loopback-only HTTP servers with no externally
+reachable listener.
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import csv
 from datetime import datetime
 from dataclasses import fields
@@ -26,6 +28,15 @@ from uuid import uuid4
 
 from app_config import APP_BUILD, APP_VERSION, HISTORY_LIMIT, MAX_BATCH_LINKS, resource_dir
 from app_logging import configure_logging, export_diagnostic_bundle, runtime_diagnostics
+from platform_support import (
+    IS_WINDOWS,
+    app_data_dir,
+    child_environment,
+    child_process_options,
+    downloads_dir,
+    read_clipboard_text,
+    terminate_process_tree,
+)
 from preview_cache import PREVIEW_CACHE_SCHEME, PreviewServer
 
 BASE_DIR = resource_dir()
@@ -36,7 +47,7 @@ VENDOR_DIR = BASE_DIR / "vendor"
 # interrupted", WebKitErrorDomain 102), so resolve to the real file before
 # building the file:// URI. Symlinks elsewhere still work for plain reads.
 INDEX_URL = (BASE_DIR / "index.html").resolve().as_uri()
-ICON_PATH = (BASE_DIR / "assets" / "AppIcon.icns").resolve()
+ICON_PATH = (BASE_DIR / "assets" / ("AppIcon.ico" if IS_WINDOWS else "AppIcon.icns")).resolve()
 # Downloads are network-bound, so a small pool overlaps their latency without
 # hammering the CDN. Same-name files are still serialised by a per-name lock so
 # two saves for one resource cannot both decide the target is missing.
@@ -55,8 +66,11 @@ ALLOWED_MEDIA_KINDS = {"video", "image"}
 ALLOWED_URL_SCHEMES = {"http", "https"}
 
 
+_MAIN_WINDOW: Any = None
+
+
 def _apply_dock_badge(label: str, only_when_inactive: bool = False) -> None:
-    """Update the native Dock badge on AppKit's main thread."""
+    """Update the native attention badge on AppKit's main thread."""
     try:
         from AppKit import NSApp
 
@@ -69,7 +83,41 @@ def _apply_dock_badge(label: str, only_when_inactive: bool = False) -> None:
         return
 
 
+def _flash_taskbar() -> None:
+    """Flash the Windows taskbar button for a finished background job."""
+    try:
+        form = getattr(_MAIN_WINDOW, "native", None)
+        if form is None:
+            return
+
+        class FLASHWINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", ctypes.c_uint),
+                ("hwnd", ctypes.c_void_p),
+                ("dwFlags", ctypes.c_uint),
+                ("uCount", ctypes.c_uint),
+                ("dwTimeout", ctypes.c_uint),
+            ]
+
+        hwnd = int(form.Handle)
+        info = FLASHWINFO(
+            ctypes.sizeof(FLASHWINFO),
+            hwnd,
+            0x00000003 | 0x00000004,  # FLASHW_ALL | FLASHW_TIMERNOFG
+            3,
+            0,
+        )
+        ctypes.windll.user32.FlashWindowEx(ctypes.byref(info))  # type: ignore[attr-defined]
+    except Exception:
+        # A missing native handle must never break a parse job.
+        return
+
+
 def _schedule_dock_badge(label: str, only_when_inactive: bool = False) -> None:
+    if IS_WINDOWS:
+        if label:
+            _flash_taskbar()
+        return
     try:
         from PyObjCTools import AppHelper
 
@@ -106,7 +154,7 @@ class PickerApi:
         self._history_path = (
             Path(history_path).expanduser()
             if history_path is not None
-            else Path.home() / "Library" / "Application Support" / "视频资源整理" / "parse_history.sqlite3"
+            else app_data_dir() / "parse_history.sqlite3"
         )
 
     def start_parse(self, text: str, profile_mode: bool = False) -> dict[str, Any]:
@@ -242,8 +290,8 @@ class PickerApi:
         suffix = ".csv" if normalized == "csv" else ".txt"
         default_name = f"视频资源整理-解析记录-{datetime.now():%Y%m%d-%H%M%S}{suffix}"
         paths = webview.windows[0].create_file_dialog(
-            webview.SAVE_DIALOG,
-            directory=str(Path.home() / "Downloads"),
+            webview.FileDialog.SAVE,
+            directory=str(downloads_dir()),
             save_filename=default_name,
             file_types=("CSV 文件 (*.csv)",) if normalized == "csv" else ("文本文件 (*.txt)",),
         )
@@ -278,8 +326,8 @@ class PickerApi:
 
     def export_diagnostics(self) -> dict[str, Any]:
         paths = webview.windows[0].create_file_dialog(
-            webview.FOLDER_DIALOG,
-            directory=str(Path.home() / "Downloads"),
+            webview.FileDialog.FOLDER,
+            directory=str(downloads_dir()),
         )
         if not paths:
             return {"ok": False, "cancelled": True, "message": "已取消导出。"}
@@ -424,7 +472,12 @@ class PickerApi:
                 text=True,
                 bufsize=1,
                 cwd=BASE_DIR,
-                start_new_session=True,
+                # Windows would otherwise decode the child's UTF-8 JSON with the
+                # ANSI code page and corrupt Chinese titles.
+                encoding="utf-8",
+                errors="replace",
+                env=child_environment(),
+                **child_process_options(),
             )
             with self._jobs_lock:
                 self._parse_processes[job_id] = process
@@ -583,15 +636,9 @@ class PickerApi:
 
     @staticmethod
     def _signal_parse_process(process: subprocess.Popen[str], sig: signal.Signals) -> None:
-        if process.poll() is not None:
-            return
-        try:
-            os.killpg(os.getpgid(process.pid), sig)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                process.send_signal(sig)
-            except ProcessLookupError:
-                pass
+        # Windows has no POSIX signal delivery for child processes, so the
+        # platform helper switches to a whole-tree termination there.
+        terminate_process_tree(process, force=sig == getattr(signal, "SIGKILL", None))
 
     @staticmethod
     def _parse_api_error(code: str) -> dict[str, Any]:
@@ -599,22 +646,14 @@ class PickerApi:
         return {"ok": False, "message": f"{message} {hint}", "error_code": code, "results": []}
 
     def clipboard_text(self) -> dict[str, Any]:
-        """Read the macOS clipboard outside WebKit's local-file restrictions."""
-        try:
-            completed = subprocess.run(
-                ["/usr/bin/pbpaste"],
-                text=True,
-                capture_output=True,
-                timeout=3,
-            )
-        except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
-            return {"ok": False, "text": "", "message": f"无法读取剪贴板：{exc}"}
-        if completed.returncode != 0:
-            return {"ok": False, "text": "", "message": "无法读取剪贴板，请手动粘贴。"}
-        return {"ok": True, "text": completed.stdout}
+        """Read the system clipboard outside the WebView's local-file rules."""
+        ok, text, message = read_clipboard_text()
+        if not ok:
+            return {"ok": False, "text": "", "message": message or "无法读取剪贴板，请手动粘贴。"}
+        return {"ok": True, "text": text}
 
     def choose_folder(self) -> str:
-        paths = webview.windows[0].create_file_dialog(webview.FOLDER_DIALOG)
+        paths = webview.windows[0].create_file_dialog(webview.FileDialog.FOLDER)
         return paths[0] if paths else ""
 
     def start_download(self, values: list[dict[str, Any]], folder: str) -> dict[str, Any]:
@@ -716,7 +755,7 @@ class PickerApi:
     def get_initial_state(self) -> dict[str, Any]:
         diagnostics = runtime_diagnostics()
         return {
-            "folder": os.path.expanduser("~/Downloads/ShortVideoPicker"),
+            "folder": str(downloads_dir() / "ShortVideoPicker"),
             "version": APP_VERSION,
             "build": APP_BUILD,
             "app_path": _application_path(),
@@ -746,8 +785,10 @@ class PickerApi:
         if not target.is_absolute():
             raise ValueError("保存位置必须是本机绝对路径。")
         resolved = target.resolve(strict=False)
-        if resolved == Path("/"):
-            raise ValueError("不能把系统根目录作为保存位置。")
+        # "/" on macOS, "C:\\" on Windows: a bare volume root is never a
+        # sensible destination for a batch download.
+        if resolved == Path(resolved.anchor):
+            raise ValueError("不能把磁盘根目录作为保存位置。")
         return str(resolved)
 
     @staticmethod
@@ -805,6 +846,7 @@ def _prepare_close(window: Any, api: PickerApi) -> None:
 
 
 def main() -> None:
+    global _MAIN_WINDOW
     preview_server = PreviewServer()
     preview_server.start()
     api = PickerApi(preview_server=preview_server)
@@ -822,6 +864,7 @@ def main() -> None:
             "global.cancel": "取消",
         },
     )
+    _MAIN_WINDOW = window
     window.events.closing += lambda: _prepare_close(window, api)
 
     def close_resources() -> None:
@@ -840,7 +883,7 @@ def main() -> None:
     )
     try:
         webview.start(
-            gui="cocoa",
+            gui="edgechromium" if IS_WINDOWS else "cocoa",
             private_mode=False,
             icon=str(ICON_PATH),
             debug=debug_enabled,

@@ -17,7 +17,6 @@ import re
 import shutil
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -44,16 +43,26 @@ from core import (
     suggest_name,
 )
 from preview_cache import cache_preview
+from platform_support import (
+    CREATE_NO_WINDOW,
+    IS_WINDOWS,
+    cleanup_stale_browser_profiles,
+    edge_candidates,
+    find_ffmpeg,
+    terminate_process_tree,
+    windows_file_version,
+)
 
 
 # Preview generation may process several resources together. Keep total
-# first-frame extraction bounded so the Mac stays responsive.
+# first-frame extraction bounded so the machine stays responsive.
 PREVIEW_SEMAPHORE = threading.Semaphore(4)
 
 
 # Deliberately do not fall back to Google Chrome. The parser must never take
-# over the user's daily Chrome process or profile.
-BROWSERS = ("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",)
+# over the user's daily Chrome process or profile.  On Windows the installed
+# Edge lives under Program Files (x86) or the per-user app directory.
+BROWSERS = tuple(edge_candidates())
 BROWSER_START_TIMEOUT = 40
 DOUYIN_PAGE_TIMEOUT = 40
 DOUYIN_CHALLENGE_RELOAD_AFTER = 16
@@ -86,16 +95,27 @@ EDGE_DISABLED_FEATURES = (
 def _browser_user_agent(browser: str) -> str:
     """Keep the advertised Chromium major aligned with the installed Edge."""
     version = "131.0.0.0"
-    try:
-        info_path = Path(browser).parent.parent / "Info.plist"
-        with info_path.open("rb") as info_file:
-            installed = str(plistlib.load(info_file).get("CFBundleShortVersionString") or "")
-        if re.fullmatch(r"\d+(?:\.\d+){1,3}", installed):
+    if IS_WINDOWS:
+        # The launcher stub sits in Application\msedge.exe, so prefer the real
+        # file version resource and fall back to a version-named directory.
+        installed = windows_file_version(browser)
+        if not re.fullmatch(r"\d+(?:\.\d+){1,3}", installed):
+            candidate = Path(browser).parent.name
+            installed = candidate if re.fullmatch(r"\d+(?:\.\d+){1,3}", candidate) else ""
+        if installed:
             version = installed
-    except (OSError, ValueError, plistlib.InvalidFileException):
-        pass
+    else:
+        try:
+            info_path = Path(browser).parent.parent / "Info.plist"
+            with info_path.open("rb") as info_file:
+                installed = str(plistlib.load(info_file).get("CFBundleShortVersionString") or "")
+            if re.fullmatch(r"\d+(?:\.\d+){1,3}", installed):
+                version = installed
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            pass
+    platform_token = "Windows NT 10.0; Win64; x64" if IS_WINDOWS else "Macintosh; Intel Mac OS X 10_15_7"
     return (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        f"Mozilla/5.0 ({platform_token}) "
         f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version} Safari/537.36"
     )
 
@@ -159,43 +179,54 @@ class PublicBrowser:
         self._page_websocket_url = ""
         self._page_target_id = ""
 
+    def _launch_arguments(self, browser: str) -> list[str]:
+        """Return the isolated headless launch command for this platform."""
+        arguments = [
+            browser,
+            f"--remote-debugging-port={self.port}",
+            f"--remote-allow-origins=http://127.0.0.1:{self.port}",
+            f"--user-data-dir={self.profile}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            # Old headless was removed in Chromium 132; the new mode exposes the
+            # same CDP surface and is what current Edge builds expect.
+            "--headless=new" if IS_WINDOWS else "--headless",
+            "--disable-sync",
+            "--disable-background-mode",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-default-apps",
+            "--disable-gpu",
+            "--disable-extensions",
+            f"--disable-features={','.join(EDGE_DISABLED_FEATURES)}",
+            # Avoid announcing the isolated renderer as HeadlessChrome to
+            # public pages. This does not use or modify Google Chrome.
+            f"--user-agent={_browser_user_agent(browser)}",
+            "--window-size=1440,1000",
+        ]
+        if not IS_WINDOWS:
+            # Guest mode, the startup-window suppression and the mock keychain
+            # are macOS-specific hardening.  On Windows the throw-away profile
+            # already keeps the user's Microsoft account out of the session.
+            arguments.extend(["--guest", "--no-startup-window", "--use-mock-keychain"])
+        arguments.append("about:blank")
+        return arguments
+
     def _request_json(self, path: str, method: str = "GET", timeout: float = 1) -> Any:
         request = Request(f"{self.base}{path}", method=method)
         with urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
 
     def start(self) -> None:
+        cleanup_stale_browser_profiles()
         browser = next((path for path in BROWSERS if os.path.exists(path)), "")
         if not browser:
             raise RuntimeError("未找到独立的 Edge 解析组件。")
         self.process = subprocess.Popen(
-            [
-                browser,
-                f"--remote-debugging-port={self.port}",
-                f"--remote-allow-origins=http://127.0.0.1:{self.port}",
-                f"--user-data-dir={self.profile}",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--headless",
-                "--guest",
-                "--no-startup-window",
-                "--disable-sync",
-                "--disable-background-mode",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-default-apps",
-                "--use-mock-keychain",
-                "--disable-gpu",
-                "--disable-extensions",
-                f"--disable-features={','.join(EDGE_DISABLED_FEATURES)}",
-                # Avoid announcing the isolated renderer as HeadlessChrome to
-                # public pages. This does not use or modify Google Chrome.
-                f"--user-agent={_browser_user_agent(browser)}",
-                "--window-size=1440,1000",
-                "about:blank",
-            ],
+            self._launch_arguments(browser),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW,
         )
         deadline = time.monotonic() + BROWSER_START_TIMEOUT
         last_error = ""
@@ -212,19 +243,20 @@ class PublicBrowser:
         raise RuntimeError(f"公开解析浏览器启动超时{detail}")
 
     def close(self) -> None:
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
+        if self.process is not None:
+            # The renderer spawns helper processes; stop the whole tree so no
+            # orphaned Edge keeps the throw-away profile locked.
+            terminate_process_tree(self.process, force=False)
             try:
                 self.process.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                self.process.kill()
+                terminate_process_tree(self.process, force=True)
         self._page_websocket_url = ""
         self._page_target_id = ""
-        # Edge's Rosetta helper processes can briefly recreate the user-data
-        # directory after the main process has already exited.  Do not stop at
-        # the first successful rmtree: require the path to stay absent for a
-        # short grace period, otherwise termination can leave an empty profile
-        # directory behind.
+        # Edge helpers can briefly recreate the user-data directory after the
+        # main process has already exited.  Do not stop at the first successful
+        # rmtree: require the path to stay absent for a short grace period,
+        # otherwise termination can leave an empty profile directory behind.
         cleanup_deadline = time.monotonic() + 5
         absent_since: float | None = None
         while time.monotonic() < cleanup_deadline:
@@ -988,19 +1020,8 @@ def _video_preview_and_hash(url: str) -> tuple[str, int | None]:
 
 
 def _ffmpeg_path() -> str:
-    """Find ffmpeg even when Finder launches the app with a minimal PATH."""
-    frozen_root = Path(getattr(sys, "_MEIPASS", "")) if getattr(sys, "_MEIPASS", "") else None
-    if frozen_root is not None:
-        bundled = frozen_root / "bin" / "ffmpeg"
-        if bundled.is_file() and os.access(bundled, os.X_OK):
-            return str(bundled)
-    discovered = shutil.which("ffmpeg")
-    if discovered:
-        return discovered
-    for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return ""
+    """Find ffmpeg even when the app is launched with a minimal PATH."""
+    return find_ffmpeg()
 
 
 def _hash_distance(left: int, right: int) -> int:
