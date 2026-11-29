@@ -97,19 +97,19 @@
             <input class="plugin-number" id="plugin-interval-input" type="number" min="1" max="1440" value="10">
             <span>分钟自动扫描一次</span>
           </label>
-          <label class="plugin-check-field" title="勾选后将在后台提前解析新收藏，隔太久不保存可能链接过期">
+          <label class="plugin-check-field" title="勾选后将在后台提前解析新收藏，关闭后隐藏预解析按钮">
             <input id="plugin-auto-preparse-toggle" type="checkbox">
-            <span>开启后台预解析（默认关闭，关闭后隐藏相关按钮）</span>
+            <span>后台预解析</span>
           </label>
-          <label class="plugin-check-field" title="正式解析成功后，按风控限速自动彻底取消该视频的抖音收藏（不动基点视频）">
+          <label class="plugin-check-field" title="获取到新收藏分享链接并保存本地后，按风控限速自动彻底取消该视频的抖音收藏（不动基点视频）">
             <input id="plugin-auto-unfavorite-toggle" type="checkbox">
-            <span>解析成功后自动彻底取消收藏（默认关闭）</span>
+            <span>获取链接后自动取消收藏</span>
           </label>
-          <p class="plugin-hint">取消收藏采用防风控限速：每条间隔 1~4 秒，3 秒内最多处理 3 条，且绝不改动基点视频。</p>
+          <p class="plugin-hint">限速取消（每条 1~4 秒，3 秒内最多 3 条），不改动基点视频。</p>
         </div>
         <div class="plugin-row">
           <button class="button light" id="plugin-check-now-btn" type="button">立即扫描</button>
-          <button class="button ghost" id="plugin-open-dir-btn" type="button">打开数据目录</button>
+          <button class="button ghost" id="plugin-open-dir-btn" type="button">数据目录</button>
         </div>
       </section>
 
@@ -119,23 +119,23 @@
           <span class="plugin-queue-summary" id="plugin-queue-summary">待解析 0 条</span>
         </div>
         <div class="plugin-queue-actions">
-          <button class="button primary" id="plugin-parse-pending-btn" type="button" hidden>解析全部新收藏</button>
-          <button class="button primary" id="plugin-load-preparsed-btn" type="button" hidden>打开已预解析结果</button>
-          <button class="button light" id="plugin-preparse-pending-btn" type="button" hidden>后台预解析</button>
-          <button class="button ghost" id="plugin-clear-queue-btn" type="button" disabled>清空列表</button>
+          <button class="button primary" id="plugin-parse-pending-btn" type="button" hidden>解析全部</button>
+          <button class="button primary" id="plugin-load-preparsed-btn" type="button" hidden>打开预解析</button>
+          <button class="button light" id="plugin-preparse-pending-btn" type="button" hidden>预解析</button>
+          <button class="button ghost" id="plugin-clear-queue-btn" type="button" disabled>清空</button>
         </div>
         <div class="plugin-queue-list" id="plugin-queue-list" role="list"></div>
       </section>
 
-      <section class="plugin-section plugin-unfavorite-section" id="plugin-unfavorite-section" hidden>
+      <section class="plugin-section plugin-unfavorite-section" id="plugin-unfavorite-section">
         <div class="plugin-section-head">
-          <strong>5. 已解析待取消收藏</strong>
+          <strong>5. 待取消</strong>
           <span class="plugin-queue-summary" id="plugin-unfavorite-summary">0 条</span>
         </div>
         <div class="plugin-queue-actions">
-          <button class="button danger" id="plugin-unfavorite-now-btn" type="button" hidden>一键彻底取消收藏</button>
-          <button class="button light" id="plugin-stop-unfavorite-btn" type="button" hidden>停止取消</button>
-          <button class="button ghost" id="plugin-clear-unfavorite-btn" type="button" disabled>全部忽略</button>
+          <button class="button danger" id="plugin-unfavorite-now-btn" type="button" disabled>一键取消收藏</button>
+          <button class="button light" id="plugin-stop-unfavorite-btn" type="button" hidden>停止</button>
+          <button class="button ghost" id="plugin-clear-unfavorite-btn" type="button" disabled>清空</button>
         </div>
         <div class="plugin-queue-list" id="plugin-unfavorite-list" role="list"></div>
       </section>

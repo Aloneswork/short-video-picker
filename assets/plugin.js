@@ -142,16 +142,16 @@
       ? `待解析 ${pendingCount} 条 · 已预解析 ${preparsedCount} 条`
       : `待解析 ${pendingCount} 条`;
     loadPreparsedBtn.hidden = preparsedCount === 0;
-    loadPreparsedBtn.textContent = `打开已预解析结果 (${preparsedCount})`;
+    loadPreparsedBtn.textContent = `打开预解析 (${preparsedCount})`;
     parsePendingBtn.hidden = pendingCount === 0;
-    parsePendingBtn.textContent = `解析全部新收藏 (${pendingCount})`;
+    parsePendingBtn.textContent = `解析全部 (${pendingCount})`;
     // Hide pre-parse trigger completely when pre-parsing is turned OFF.
     preparsePendingBtn.hidden = !preparseEnabled || pendingCount === 0 || Boolean(st.preparsing);
-    preparsePendingBtn.textContent = `后台预解析 (${pendingCount})`;
+    preparsePendingBtn.textContent = `预解析 (${pendingCount})`;
     clearBtn.disabled = queue.length === 0;
 
     if (!queue.length) {
-      list.innerHTML = '<div class="plugin-queue-empty">暂无新发现的收藏视频。<br>扫描到新收藏后会自动保存在这里，解析成功后原链接自动删除。</div>';
+      list.innerHTML = '<div class="plugin-queue-empty">暂无新收藏；扫描到后会自动保存，解析后自动清除原链接。</div>';
       return;
     }
 
@@ -203,19 +203,21 @@
     const items = Array.isArray(st.unfavorite_queue) ? st.unfavorite_queue : [];
     const count = items.length;
     const running = Boolean(st.unfavoriting);
-    section.hidden = count === 0 && !running;
+    // Keep the section and manual one-click button always visible so users
+    // can always see and trigger manual unfavorite at any time.
+    section.hidden = false;
     summary.textContent = running
       ? `执行中 ${st.unfavorite_progress || ''} · 剩余 ${count} 条`.trim()
       : `${count} 条`;
 
-    runBtn.hidden = count === 0 || running;
-    runBtn.disabled = !st.logged_in || Boolean(st.login_in_progress);
-    runBtn.textContent = `一键彻底取消收藏 (${count})`;
+    runBtn.hidden = running;
+    runBtn.disabled = count === 0 || !st.logged_in || Boolean(st.login_in_progress);
+    runBtn.textContent = count > 0 ? `一键取消收藏 (${count})` : '一键取消收藏';
     stopBtn.hidden = !running;
     clearBtn.disabled = count === 0 || running;
 
     if (!count) {
-      list.innerHTML = '';
+      list.innerHTML = '<div class="plugin-queue-empty">暂无待取消项；获取新链接后会自动加入。</div>';
       return;
     }
 
@@ -225,7 +227,7 @@
       const statusText = status === 'failed' ? '取消失败' : (status === 'running' ? '取消中…' : '待取消');
       const metaParts = [];
       if (item.author) metaParts.push(item.author);
-      if (item.parsed_at) metaParts.push(`解析于 ${formatHistoryTime(item.parsed_at)}`);
+      if (item.parsed_at) metaParts.push(`获取于 ${formatHistoryTime(item.parsed_at)}`);
       const errBlock = item.error_message
         ? `<div class="plugin-queue-err">${escapeHtml(item.error_message)}</div>`
         : '';
@@ -546,7 +548,7 @@
         try {
           const st = await api().plugin_update_config(null, null, autoUnfavorite);
           renderState(st);
-          notify(autoUnfavorite ? '已开启：正式解析成功后将按风控节奏自动彻底取消收藏。' : '已关闭自动取消收藏（仍可随时手动一键取消）。');
+          notify(autoUnfavorite ? '已开启：获取新收藏链接后将按风控节奏自动彻底取消收藏。' : '已关闭自动取消收藏（仍可在下方随时手动一键取消）。');
         } catch (error) {
           event.target.checked = !autoUnfavorite;
           notify(error.message || '更新取消收藏设置失败。');

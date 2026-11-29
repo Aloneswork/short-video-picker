@@ -395,26 +395,33 @@ def compute_incremental_additions(
     new_items: list[FavoriteVideo] = []
     local_seen: set[str] = set()
     anchor_hit = False
+    anchor_idx: int | None = None
 
-    for video in scanned_videos:
+    for idx, video in enumerate(scanned_videos):
         if not video.aweme_id:
             continue
         if video.aweme_id in stop_set:
             anchor_hit = True
+            anchor_idx = idx
             break
         if video.aweme_id in seen_ids or video.aweme_id in local_seen:
             continue
         local_seen.add(video.aweme_id)
         new_items.append(video)
 
-    # Refresh the rolling watermark with the newest IDs from this scan so that
-    # future checks stop promptly even if the newest video is later unfavorited.
-    merged_watermarks: list[str] = []
-    for candidate_id in [video.aweme_id for video in scanned_videos[:WATERMARK_LIMIT]] + list(watermark_ids):
-        if candidate_id and candidate_id not in merged_watermarks:
-            merged_watermarks.append(candidate_id)
-        if len(merged_watermarks) >= WATERMARK_LIMIT:
-            break
+    # Keep rolling watermarks anchored at the surviving baseline/watermark and
+    # older videos beneath it, so newly discovered items above the baseline
+    # (which may be unfavorited immediately) never evict fallback watermarks.
+    if anchor_idx is not None:
+        anchor_tail = [video.aweme_id for video in scanned_videos[anchor_idx : anchor_idx + WATERMARK_LIMIT]]
+        merged_watermarks: list[str] = []
+        for candidate_id in anchor_tail + list(watermark_ids):
+            if candidate_id and candidate_id not in merged_watermarks:
+                merged_watermarks.append(candidate_id)
+            if len(merged_watermarks) >= WATERMARK_LIMIT:
+                break
+    else:
+        merged_watermarks = list(watermark_ids)[:WATERMARK_LIMIT]
 
     return new_items, anchor_hit, merged_watermarks
 
@@ -617,6 +624,7 @@ class FavoritesPluginStore:
                                     "folder_id": folder_id,
                                     "folder_name": folder_name[:120],
                                     "media_type": video.media_type,
+                                    "aweme_type": int(video.aweme_type or 0),
                                     "discovered_at": timestamp,
                                     "status": "pending",
                                 }
@@ -1617,34 +1625,134 @@ class DouyinSilentBrowser:
         id_js = json.dumps(str(aweme_id))
         type_num = int(aweme_type or 0)
         return f"""
-        new Promise((resolve) => {{
-          try {{
-            const xhr = new XMLHttpRequest();
-            const url = '/aweme/v1/web/aweme/collect/?device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1&version_code=190500&version_name=19.5.0&cookie_enabled=true&platform=PC';
-            xhr.open('POST', url, true);
-            xhr.withCredentials = true;
-            xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
-            xhr.timeout = 12000;
-            xhr.onload = () => {{
-              const raw = xhr.responseText || '';
-              let parsed = null;
-              try {{ parsed = JSON.parse(raw); }} catch {{}}
-              const riskHeader = xhr.getResponseHeader('x-whale-throughput-abort-data') || '';
-              resolve(JSON.stringify({{
-                http_status: xhr.status,
+        (async () => {{
+          const awemeId = {id_js};
+          const awemeType = {type_num};
+          const bodyStr = 'aweme_id=' + encodeURIComponent(awemeId) + '&action=0&aweme_type=' + awemeType;
+          const readHeader = (headers, name) => {{
+            if (!headers) return '';
+            const lower = name.toLowerCase();
+            if (typeof headers.get === 'function') {{
+              return String(headers.get(name) || headers.get(lower) || '');
+            }}
+            for (const key of Object.keys(headers)) {{
+              if (key.toLowerCase() === lower) return String(headers[key] || '');
+            }}
+            return '';
+          }};
+          const hasRiskHeader = (headers) => {{
+            const whale = readHeader(headers, 'x-whale-throughput-abort-data');
+            const verify = readHeader(headers, 'x-tt-verify-passport-decision');
+            return Boolean(whale) || Boolean(verify && verify !== '0');
+          }};
+          const readCookie = (name) => {{
+            const parts = String(document.cookie || '').split(';');
+            for (const part of parts) {{
+              const idx = part.indexOf('=');
+              if (idx < 0) continue;
+              if (part.slice(0, idx).trim() === name) return decodeURIComponent(part.slice(idx + 1).trim());
+            }}
+            return '';
+          }};
+
+          // 1. Prefer Douyin's own window.axiosInstance so webid, uifid, version_code,
+          //    CSRF token, and bdms/a_bogus signing interceptors are applied natively.
+          const axiosFn = (typeof window.axiosInstance === 'function')
+            ? window.axiosInstance
+            : (window.axiosInstance && typeof window.axiosInstance.request === 'function'
+              ? window.axiosInstance.request.bind(window.axiosInstance)
+              : null);
+          if (axiosFn) {{
+            try {{
+              const resp = await axiosFn({{
+                url: '/aweme/v1/web/aweme/collect/',
+                method: 'POST',
+                params: {{
+                  device_platform: 'webapp',
+                  aid: 6383,
+                  channel: 'channel_pc_web',
+                  pc_client_type: 1,
+                  update_version_code: '170400',
+                  cookie_enabled: true,
+                  platform: 'PC',
+                }},
+                data: bodyStr,
+                withCredentials: true,
+                timeout: 12000,
+                headers: {{
+                  'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                }},
+              }});
+              const isWrapped = resp && typeof resp === 'object' && ('data' in resp) && typeof resp.status === 'number';
+              const httpStatus = isWrapped ? resp.status : 200;
+              const data = isWrapped ? resp.data : resp;
+              const headers = isWrapped ? resp.headers : null;
+              const parsed = (typeof data === 'string') ? (() => {{ try {{ return JSON.parse(data); }} catch {{ return null; }} }})() : data;
+              const snippet = typeof data === 'string' ? data.slice(0, 180) : JSON.stringify(data || {{}}).slice(0, 180);
+              return JSON.stringify({{
+                via: 'axiosInstance',
+                http_status: httpStatus,
                 status_code: parsed && typeof parsed.status_code === 'number' ? parsed.status_code : null,
                 status_msg: parsed ? String(parsed.status_msg || '') : '',
-                risk_header: Boolean(riskHeader),
-                snippet: raw.slice(0, 180)
-              }}));
-            }};
-            xhr.onerror = () => resolve(JSON.stringify({{ http_status: 0, error: 'network_error' }}));
-            xhr.ontimeout = () => resolve(JSON.stringify({{ http_status: 0, error: 'timeout' }}));
-            xhr.send('aweme_id=' + encodeURIComponent({id_js}) + '&action=0&aweme_type={type_num}');
-          }} catch (err) {{
-            resolve(JSON.stringify({{ http_status: 0, error: String(err) }}));
+                risk_header: hasRiskHeader(headers),
+                snippet,
+              }});
+            }} catch (err) {{
+              if (err && err.response) {{
+                const resp = err.response;
+                const data = resp.data;
+                const parsed = (typeof data === 'string') ? (() => {{ try {{ return JSON.parse(data); }} catch {{ return null; }} }})() : data;
+                const snippet = typeof data === 'string' ? data.slice(0, 180) : JSON.stringify(data || {{}}).slice(0, 180);
+                return JSON.stringify({{
+                  via: 'axiosInstance',
+                  http_status: Number(resp.status || 0),
+                  status_code: parsed && typeof parsed.status_code === 'number' ? parsed.status_code : null,
+                  status_msg: parsed ? String(parsed.status_msg || '') : String(err.message || ''),
+                  risk_header: hasRiskHeader(resp.headers),
+                  snippet,
+                }});
+              }}
+              // Fall through to raw XHR if axiosInstance failed before issuing HTTP.
+            }}
           }}
-        }})
+
+          // 2. Fallback: raw XMLHttpRequest (still intercepted by Douyin's bdms XHR hook).
+          return await new Promise((resolve) => {{
+            try {{
+              const xhr = new XMLHttpRequest();
+              const uifid = readCookie('UIFID') || readCookie('uifid');
+              const uifidQuery = uifid ? ('&uifid=' + encodeURIComponent(uifid)) : '';
+              const url = '/aweme/v1/web/aweme/collect/?device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1&version_code=170400&version_name=17.4.0&update_version_code=170400&cookie_enabled=true&platform=PC' + uifidQuery;
+              xhr.open('POST', url, true);
+              xhr.withCredentials = true;
+              xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+              if (uifid) {{
+                try {{ xhr.setRequestHeader('uifid', uifid); }} catch {{}}
+              }}
+              xhr.timeout = 12000;
+              xhr.onload = () => {{
+                const raw = xhr.responseText || '';
+                let parsed = null;
+                try {{ parsed = JSON.parse(raw); }} catch {{}}
+                const riskHeader = xhr.getResponseHeader('x-whale-throughput-abort-data') || '';
+                const verifyHeader = xhr.getResponseHeader('x-tt-verify-passport-decision') || '';
+                resolve(JSON.stringify({{
+                  via: 'xhr',
+                  http_status: xhr.status,
+                  status_code: parsed && typeof parsed.status_code === 'number' ? parsed.status_code : null,
+                  status_msg: parsed ? String(parsed.status_msg || '') : '',
+                  risk_header: Boolean(riskHeader) || Boolean(verifyHeader && verifyHeader !== '0'),
+                  snippet: raw.slice(0, 180)
+                }}));
+              }};
+              xhr.onerror = () => resolve(JSON.stringify({{ via: 'xhr', http_status: 0, error: 'network_error' }}));
+              xhr.ontimeout = () => resolve(JSON.stringify({{ via: 'xhr', http_status: 0, error: 'timeout' }}));
+              xhr.send(bodyStr);
+            }} catch (err) {{
+              resolve(JSON.stringify({{ via: 'xhr', http_status: 0, error: String(err) }}));
+            }}
+          }});
+        }})()
         """
 
     def unfavorite_videos(
@@ -1653,6 +1761,7 @@ class DouyinSilentBrowser:
         *,
         rate_limiter: UnfavoriteRateLimiter | None = None,
         stop_event: threading.Event | None = None,
+        on_item_start: Callable[[str], None] | None = None,
         on_item_result: Callable[[str, bool, str], None] | None = None,
     ) -> dict[str, Any]:
         """Thoroughly cancel favorites (action=0) in headless silent mode with rate limiting."""
@@ -1667,8 +1776,21 @@ class DouyinSilentBrowser:
                 client.call("Page.navigate", {"url": DOUYIN_FAVORITES_URL}, timeout=20)
             except TimeoutError:
                 pass
-            # Allow Douyin's own bdms/acrawler XHR signer to initialize on the page.
-            self._drain_events(client, duration=3.5)
+            # Wait for Douyin's axiosInstance + bdms signer to initialize on the page.
+            self._drain_events(client, duration=1.5)
+            ready_deadline = time.monotonic() + 4.5
+            while time.monotonic() < ready_deadline:
+                if stop_event and stop_event.is_set():
+                    break
+                ready = bool(
+                    self._eval_json(
+                        client,
+                        "(() => typeof window.axiosInstance === 'function' || Boolean(window.axiosInstance && typeof window.axiosInstance.request === 'function'))()",
+                    )
+                )
+                if ready:
+                    break
+                self._drain_events(client, duration=0.35)
             if not self.has_douyin_auth_cookies(client):
                 return {
                     "logged_in": False,
@@ -1687,6 +1809,8 @@ class DouyinSilentBrowser:
                 aweme_type = int(entry.get("aweme_type") or 0)
                 if not aweme_id:
                     continue
+                if on_item_start:
+                    on_item_start(aweme_id)
                 try:
                     raw = client.call(
                         "Runtime.evaluate",
@@ -1706,10 +1830,11 @@ class DouyinSilentBrowser:
                 status_code = parsed.get("status_code")
                 status_msg = str(parsed.get("status_msg") or "").strip()
                 snippet = str(parsed.get("snippet") or "")
+                via = str(parsed.get("via") or "unknown")
                 is_risk = (
                     bool(parsed.get("risk_header"))
                     or http_status in {403, 429}
-                    or any(tok in (status_msg + snippet) for tok in ("验证", "频繁", "风控", "captcha", "verify"))
+                    or any(tok in (status_msg + snippet).lower() for tok in ("验证", "频繁", "风控", "captcha", "verify"))
                 )
                 if http_status == 200 and status_code == 0:
                     succeeded += 1
@@ -1720,6 +1845,15 @@ class DouyinSilentBrowser:
                     err_text = status_msg or parsed.get("error") or f"HTTP {http_status} / status_code={status_code}"
                     if is_risk:
                         err_text = f"触发抖音风控保护已自动暂停：{err_text}"
+                    LOGGER.warning(
+                        "favorites_unfavorite_item_failed aweme_id=%s via=%s http=%s code=%s risk=%s msg=%s",
+                        aweme_id,
+                        via,
+                        http_status,
+                        status_code,
+                        is_risk,
+                        err_text[:160],
+                    )
                     if on_item_result:
                         on_item_result(aweme_id, False, err_text)
                     if is_risk:
@@ -2308,6 +2442,8 @@ class DouyinFavoritesPlugin:
                 "last_error": "",
             }
         )
+        # Ensure the baseline video is never left in the unfavorite queue.
+        self.store.delete_unfavorite_items([aweme_id])
         self._wake_event.set()
         return {
             "ok": True,
@@ -2409,7 +2545,7 @@ class DouyinFavoritesPlugin:
                     "message": f"未指定基点，已自动以最新视频「{top.title[:24]}」作为基点，后续新增将自动捕获。",
                 }
 
-            new_videos, _anchor_hit, next_watermarks = compute_incremental_additions(
+            new_videos, anchor_hit, next_watermarks = compute_incremental_additions(
                 scanned_videos,
                 baseline_id,
                 watermark_ids,
@@ -2427,18 +2563,41 @@ class DouyinFavoritesPlugin:
                 "last_new_count": len(added),
                 "last_error": "",
             }
-            if added:
-                # Advance baseline to the newest discovered video so the next
-                # poll stops immediately at the new high-water mark.
-                newest = scanned_videos[0]
-                updates["baseline_aweme_id"] = newest.aweme_id
-                updates["baseline_title"] = newest.title[:200]
+            # Preserve the user's configured baseline video whenever it is still
+            # present in the folder (do NOT overwrite it with the newest video).
+            # Only fall back to a surviving watermark video if the previous
+            # baseline was removed from Douyin and a lower watermark was hit.
+            effective_baseline_id = baseline_id
+            baseline_video = (
+                next((v for v in scanned_videos if v.aweme_id == baseline_id), None)
+                if baseline_id
+                else None
+            )
+            if baseline_video is not None:
+                current_title = str(state.get("baseline_title") or "").strip()
+                if not current_title or current_title == f"视频 {baseline_id}":
+                    updates["baseline_title"] = baseline_video.title[:200]
+            elif anchor_hit:
+                fallback_video = next((v for v in scanned_videos if v.aweme_id in stop_ids), None)
+                if fallback_video is not None:
+                    effective_baseline_id = fallback_video.aweme_id
+                    updates["baseline_aweme_id"] = fallback_video.aweme_id
+                    updates["baseline_title"] = fallback_video.title[:200]
+
             if scan.get("account_name"):
                 updates["account_name"] = str(scan["account_name"])
             self.store.update_state(updates)
 
             if added:
                 LOGGER.info("favorites_discovered count=%s folder=%s", len(added), folder_id)
+                added_unfav = self.store.add_unfavorite_candidates(
+                    added,
+                    baseline_aweme_id=effective_baseline_id,
+                )
+                auto_unfav_started = False
+                if added_unfav and state.get("auto_unfavorite") and state.get("logged_in"):
+                    unfav_res = self.start_unfavorite(added_unfav)
+                    auto_unfav_started = bool(unfav_res.get("ok"))
                 if self._on_new_items is not None:
                     try:
                         self._on_new_items(len(added))
@@ -2446,7 +2605,15 @@ class DouyinFavoritesPlugin:
                         pass
                 if state.get("auto_preparse"):
                     self.start_preparse([item["aweme_id"] for item in added])
-                return {"new_count": len(added), "message": f"发现 {len(added)} 条新增收藏视频，已增量保存到本地。"}
+                if auto_unfav_started:
+                    return {
+                        "new_count": len(added),
+                        "message": f"发现 {len(added)} 条新增收藏，已保存链接并开始按风控节奏自动彻底取消收藏。",
+                    }
+                return {
+                    "new_count": len(added),
+                    "message": f"发现 {len(added)} 条新增收藏视频，已保存链接并加入待取消收藏列表。",
+                }
             return {"new_count": 0, "message": "暂无新增收藏视频。"}
         finally:
             with self._lock:
@@ -2573,18 +2740,11 @@ class DouyinFavoritesPlugin:
 
     def consume_preparsed(self, aweme_ids: list[str] | None = None) -> dict[str, Any]:
         """Load pre-parsed results into the main workspace and remove them from the queue."""
-        results, consumed_meta = self.store.consume_preparsed(aweme_ids)
+        results, _consumed_meta = self.store.consume_preparsed(aweme_ids)
         if not results:
             return {"ok": False, "results": [], "message": "暂无可打开的预解析结果。", "state": self.get_state()}
         if self._resolve_preview_urls is not None:
             results = self._resolve_preview_urls(results)
-        state = self.store.load_state()
-        added_unfav = self.store.add_unfavorite_candidates(
-            consumed_meta,
-            baseline_aweme_id=str(state.get("baseline_aweme_id") or ""),
-        )
-        if added_unfav and state.get("auto_unfavorite") and state.get("logged_in"):
-            self.start_unfavorite(added_unfav)
         return {
             "ok": True,
             "results": results,
@@ -2594,21 +2754,12 @@ class DouyinFavoritesPlugin:
         }
 
     def mark_links_parsed(self, links: list[str]) -> int:
-        """Called after main-UI parsing succeeds: delete share links & track unfavorite candidates."""
+        """Called after main-UI parsing succeeds: delete original share links from local queue."""
         matched = self.store.pop_parsed_links(links)
-        if not matched:
-            return 0
-        state = self.store.load_state()
-        added_unfav = self.store.add_unfavorite_candidates(
-            matched,
-            baseline_aweme_id=str(state.get("baseline_aweme_id") or ""),
-        )
-        if added_unfav and state.get("auto_unfavorite") and state.get("logged_in"):
-            self.start_unfavorite(added_unfav)
         return len(matched)
 
     def start_unfavorite(self, aweme_ids: list[str] | None = None) -> dict[str, Any]:
-        """Start throttled background thorough unfavorite (action=0) for parsed works."""
+        """Start throttled background thorough unfavorite (action=0) for discovered favorites."""
         state = self.store.load_state()
         if self._login_in_progress:
             return {"ok": False, "message": "请先完成当前抖音登录。"}
@@ -2625,7 +2776,7 @@ class DouyinFavoritesPlugin:
             and (target_set is None or item["aweme_id"] in target_set)
         ]
         if not targets:
-            return {"ok": False, "message": "没有待取消收藏的已解析视频。"}
+            return {"ok": False, "message": "没有待取消收藏的视频。"}
         with self._lock:
             if self._unfavoriting:
                 return {"ok": True, "message": "后台取消收藏已在运行中。"}
@@ -2670,6 +2821,9 @@ class DouyinFavoritesPlugin:
                     browser.start()
                     limiter = self._rate_limiter_factory()
 
+                    def on_item_start(aweme_id: str) -> None:
+                        self.store.mark_unfavorite_status(aweme_id, "running")
+
                     def on_item(aweme_id: str, ok: bool, err: str) -> None:
                         nonlocal processed
                         processed += 1
@@ -2682,12 +2836,15 @@ class DouyinFavoritesPlugin:
                             self._status_message = f"正在按风控节奏彻底取消收藏（{processed}/{total}）…"
 
                     stop_combo = self._unfavorite_stop_event
-                    result = browser.unfavorite_videos(
-                        targets,
-                        rate_limiter=limiter,
-                        stop_event=stop_combo,
-                        on_item_result=on_item,
-                    )
+                    unfav_kwargs: dict[str, Any] = {
+                        "rate_limiter": limiter,
+                        "stop_event": stop_combo,
+                        "on_item_result": on_item,
+                    }
+                    # Pass on_item_start when supported by the browser implementation.
+                    if "on_item_start" in browser.unfavorite_videos.__code__.co_varnames:
+                        unfav_kwargs["on_item_start"] = on_item_start
+                    result = browser.unfavorite_videos(targets, **unfav_kwargs)
                     if not result.get("logged_in"):
                         self.store.update_state(
                             {"logged_in": False, "last_error": str(result.get("message") or "登录态已过期")}

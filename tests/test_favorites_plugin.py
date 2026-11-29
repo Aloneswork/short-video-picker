@@ -249,12 +249,14 @@ class FavoritesPluginTests(unittest.TestCase):
                 title=f"视频 {item_id}",
             )
 
-        # Normal incremental discovery above baseline v3
+        # Normal incremental discovery above baseline v3:
+        # watermarks stay anchored at baseline v3 and older items beneath it
+        # so newly discovered items (soon unfavorited) never evict fallback watermarks.
         scanned = [make("500"), make("400"), make("300"), make("200"), make("100")]
         new_items, hit, watermarks = compute_incremental_additions(scanned, "300", ["300", "200", "100"], set())
         self.assertTrue(hit)
         self.assertEqual([v.aweme_id for v in new_items], ["500", "400"])
-        self.assertEqual(watermarks[:5], ["500", "400", "300", "200", "100"])
+        self.assertEqual(watermarks[:3], ["300", "200", "100"])
 
         # Suppose baseline 300 was deleted by user; watermark 200 prevents historical dump
         scanned_after_delete = [make("600"), make("200"), make("100")]
@@ -425,12 +427,11 @@ class FavoritesPluginTests(unittest.TestCase):
                 api._record_parse_job_history(job_id)
 
                 # v1 original share link is deleted; failed v2 remains for retry.
-                # Parsed v1 is tracked as an unfavorite candidate while auto_unfavorite is OFF.
+                # Parsing no longer re-enqueues into unfavorite_queue (enqueuing happens on discovery).
                 st = api.plugin_get_state()
                 self.assertEqual(st["pending_count"], 1)
                 self.assertEqual([item["aweme_id"] for item in st["queue"]], [v2.aweme_id])
-                self.assertEqual(st["unfavorite_count"], 1)
-                self.assertEqual([item["aweme_id"] for item in st["unfavorite_queue"]], [v1.aweme_id])
+                self.assertEqual(st["unfavorite_count"], 0)
                 remaining_links = api._favorites_plugin.store.links_file_path.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(remaining_links, [v2.share_url])
             finally:
@@ -467,12 +468,28 @@ class FavoritesPluginTests(unittest.TestCase):
             in_window = [ts for ts in acquired if start <= ts < start + 3.0]
             self.assertLessEqual(len(in_window), 3, f"Window from {start}: {in_window}")
 
-    def test_auto_and_manual_unfavorite_respects_baseline_protection(self):
+    def test_baseline_preserved_and_unfavorite_runs_immediately_on_discovery(self):
         unfavorited_ids: list[str] = []
+        v_older = FavoriteVideo("7499999999999999990", "https://www.douyin.com/video/7499999999999999990", "更早视频")
+        v_base = FavoriteVideo("7499999999999999999", "https://www.douyin.com/video/7499999999999999999", "用户指定基点")
+        v_new1 = FavoriteVideo("7488888888888888881", "https://www.douyin.com/video/7488888888888888881", "新收藏1")
+        v_new2 = FavoriteVideo("7488888888888888882", "https://www.douyin.com/note/7488888888888888882", "新图文2", media_type="note", aweme_type=68)
+        v_new3 = FavoriteVideo("7488888888888888883", "https://www.douyin.com/video/7488888888888888883", "基点被删后新收藏")
+        current_videos: list[FavoriteVideo] = [v_new1, v_base, v_older]
 
         class _TrackingBrowser(_FakeBrowser):
-            def unfavorite_videos(self, targets, *, rate_limiter=None, stop_event=None, on_item_result=None):
+            def unfavorite_videos(
+                self,
+                targets,
+                *,
+                rate_limiter=None,
+                stop_event=None,
+                on_item_start=None,
+                on_item_result=None,
+            ):
                 for entry in targets:
+                    if on_item_start:
+                        on_item_start(entry["aweme_id"])
                     unfavorited_ids.append(entry["aweme_id"])
                     if on_item_result:
                         on_item_result(entry["aweme_id"], True, "")
@@ -483,42 +500,86 @@ class FavoritesPluginTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             plugin = DouyinFavoritesPlugin(
                 plugin_dir=Path(tmp) / "plugin",
-                browser_factory=lambda prof, *, headless=True: _TrackingBrowser(prof, headless=headless),
+                browser_factory=lambda prof, *, headless=True: _TrackingBrowser(
+                    prof, headless=headless, videos=current_videos
+                ),
                 rate_limiter_factory=fast_limiter,
             )
             try:
-                plugin.store.update_state({"logged_in": True, "baseline_aweme_id": "7499999999999999999"})
-                v_base = FavoriteVideo("7499999999999999999", "https://www.douyin.com/video/7499999999999999999", "基点")
-                v_new = FavoriteVideo("7488888888888888881", "https://www.douyin.com/video/7488888888888888881", "新收藏")
-                plugin.store.add_discovered_videos([v_base, v_new], folder_id="__all__", folder_name="全部收藏")
+                plugin.store.update_state({"logged_in": True, "auto_unfavorite": False})
+                plugin.select_folder("__all__", "全部收藏")
+                plugin.set_baseline(
+                    v_base.aweme_id,
+                    title=v_base.title,
+                    snapshot_ids=[v_base.aweme_id, v_older.aweme_id],
+                )
 
-                # With auto_unfavorite OFF: parsing adds only v_new (never baseline) and waits for manual click
-                plugin.mark_links_parsed([v_base.share_url, v_new.share_url])
+                # 1. With auto_unfavorite OFF: scanning saves v_new1, preserves baseline v_base,
+                #    and immediately queues v_new1 (never baseline) for manual one-click unfavorite.
+                res1 = plugin.check_now()
+                self.assertTrue(res1["ok"])
+                self.assertEqual(res1["new_count"], 1)
                 st = plugin.get_state()
-                self.assertEqual([item["aweme_id"] for item in st["unfavorite_queue"]], [v_new.aweme_id])
+                self.assertEqual(st["baseline_aweme_id"], v_base.aweme_id)
+                self.assertEqual(st["baseline_title"], v_base.title)
+                self.assertEqual([item["aweme_id"] for item in st["queue"]], [v_new1.aweme_id])
+                self.assertEqual([item["aweme_id"] for item in st["unfavorite_queue"]], [v_new1.aweme_id])
                 self.assertEqual(unfavorited_ids, [])
 
-                # Manual one-click unfavorite clears it
-                res = plugin.start_unfavorite()
-                self.assertTrue(res["ok"])
+                # Manual one-click unfavorite executes while share link remains in queue for parsing.
+                man = plugin.start_unfavorite()
+                self.assertTrue(man["ok"])
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline and (plugin.get_state()["unfavoriting"] or plugin.get_state()["unfavorite_count"] > 0):
                     time.sleep(0.05)
-                self.assertEqual(unfavorited_ids, [v_new.aweme_id])
+                self.assertEqual(unfavorited_ids, [v_new1.aweme_id])
                 self.assertEqual(plugin.get_state()["unfavorite_count"], 0)
+                self.assertEqual(plugin.get_state()["pending_count"], 1)
 
-                # With auto_unfavorite ON: parsing automatically triggers thorough unfavorite
+                # 2. With auto_unfavorite ON: discovering v_new2 immediately triggers thorough unfavorite
+                #    right after link acquisition (before formal parsing!) AND keeps baseline = v_base.
                 plugin.update_config(auto_unfavorite=True)
-                v_auto = FavoriteVideo("7488888888888888882", "https://www.douyin.com/video/7488888888888888882", "自动取消")
-                plugin.store.add_discovered_videos([v_auto], folder_id="__all__", folder_name="全部收藏")
-                plugin.mark_links_parsed([v_auto.share_url])
+                current_videos[:] = [v_new2, v_base, v_older]
+                res2 = plugin.check_now()
+                self.assertTrue(res2["ok"])
+                self.assertEqual(res2["new_count"], 1)
                 deadline = time.monotonic() + 5
-                while time.monotonic() < deadline and v_auto.aweme_id not in unfavorited_ids:
+                while time.monotonic() < deadline and v_new2.aweme_id not in unfavorited_ids:
                     time.sleep(0.05)
-                self.assertIn(v_auto.aweme_id, unfavorited_ids)
-                self.assertEqual(plugin.get_state()["unfavorite_count"], 0)
+                st2 = plugin.get_state()
+                self.assertIn(v_new2.aweme_id, unfavorited_ids)
+                self.assertNotIn(v_base.aweme_id, unfavorited_ids)
+                self.assertEqual(st2["baseline_aweme_id"], v_base.aweme_id)
+                self.assertEqual(st2["baseline_title"], v_base.title)
+                self.assertEqual(st2["unfavorite_count"], 0)
+                # Share link stays locally saved for parsing later.
+                self.assertEqual(st2["pending_count"], 2)
+
+                # 3. If user manually deletes v_base from Douyin, scan stops at surviving watermark v_older
+                #    and promotes baseline to v_older instead of dumping older favorites.
+                current_videos[:] = [v_new3, v_older]
+                res3 = plugin.check_now()
+                self.assertTrue(res3["ok"])
+                self.assertEqual(res3["new_count"], 1)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and v_new3.aweme_id not in unfavorited_ids:
+                    time.sleep(0.05)
+                st3 = plugin.get_state()
+                self.assertEqual(st3["baseline_aweme_id"], v_older.aweme_id)
+                self.assertEqual(st3["baseline_title"], v_older.title)
+                self.assertNotIn(v_older.aweme_id, unfavorited_ids)
+                self.assertIn(v_new3.aweme_id, unfavorited_ids)
             finally:
                 plugin.shutdown()
+
+    def test_unfavorite_js_prefers_douyin_axios_instance_with_xhr_fallback(self):
+        script = DouyinSilentBrowser._unfavorite_xhr_js("7488888888888888881", 68)
+        self.assertIn("window.axiosInstance", script)
+        self.assertIn("/aweme/v1/web/aweme/collect/", script)
+        self.assertIn("&action=0&aweme_type=", script)
+        self.assertIn("XMLHttpRequest", script)
+        self.assertIn("x-whale-throughput-abort-data", script)
+        self.assertIn("x-tt-verify-passport-decision", script)
 
     def test_frontend_includes_plugin_ui_and_csp_safe_script(self):
         root = Path(__file__).resolve().parents[1]
@@ -535,6 +596,10 @@ class FavoritesPluginTests(unittest.TestCase):
         self.assertIn('id="plugin-auto-unfavorite-toggle"', html)
         self.assertIn('id="plugin-unfavorite-now-btn"', html)
         self.assertIn('id="plugin-unfavorite-section"', html)
+        # Section 5 and its manual one-click button must NOT be hidden by default.
+        self.assertIn('<section class="plugin-section plugin-unfavorite-section" id="plugin-unfavorite-section">', html)
+        self.assertNotIn('id="plugin-unfavorite-now-btn" type="button" hidden', html)
+        self.assertIn('section.hidden = false;', plugin_js)
         self.assertIn('src="assets/plugin.js"', html)
         self.assertNotIn("onload=", plugin_js)
         self.assertNotIn("onerror=", plugin_js)

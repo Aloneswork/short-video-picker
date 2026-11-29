@@ -1,4 +1,4 @@
-# 视频资源整理 v2.12.1（Build 40）
+# 视频资源整理 v2.12.2（Build 41）
 
 发布日期：2026-11-29
 
@@ -6,7 +6,7 @@
 
 ## 支持平台
 
-- **Windows 10 / 11（x64）**：提供开箱即用的自包含压缩包 `short-video-picker-v2.12.1-windows-x64.zip`（内置 Python 3.13 运行时、Pillow、pywebview 与 `ffmpeg.exe`，无需预装 Python 或 ffmpeg；界面基于系统 WebView2 Runtime，复杂作品页与插件扫描基于 Microsoft Edge）。
+- **Windows 10 / 11（x64）**：提供开箱即用的自包含压缩包 `short-video-picker-v2.12.2-windows-x64.zip`（内置 Python 3.13 运行时、Pillow、pywebview 与 `ffmpeg.exe`，无需预装 Python 或 ffmpeg；界面基于系统 WebView2 Runtime，复杂作品页与插件扫描基于 Microsoft Edge）。
 - **macOS 12+（Apple Silicon / arm64）**：由同一份源码维护（WebKit / PyObjC 后端与 `build_macos_app.sh` 均保持同步），可在 Mac 上直接从源码构建 `视频资源整理.app`。
 
 ## 本次主要更新（自 v2.8.6 以来）
@@ -16,7 +16,11 @@
 - **独立登录态 & 全程隐式静音禁播**：登录态仅保存在插件独立目录（不接触日常浏览器）；日常读取收藏夹、定时扫描与取消收藏均通过无头 Edge（`--headless=new` + `CREATE_NO_WINDOW`）后台隐式执行，绝不在前台打开抖音；结合 `--mute-audio`、CDP `Network.setBlockedURLs` 拦截音视频流与 `HTMLMediaElement.prototype.play` 覆写，彻底禁播静音；并完整适配 Microsoft Edge 151+ 及 Windows 兼容层自重启机制。
 - **指定收藏夹 + 基点增量采集**：支持选择「全部收藏」或任意自建收藏夹，通过点选候选列表（选完自动收起，支持随时点击「收起列表」手动收回；当前基点仅显示视频名称且最多 2 排超出省略）或粘贴链接/ID 设定基点，内置滚动水位保护防止基点被删后误扫历史旧收藏；默认每 10 分钟自动增量采集并构造高速可解析链接，持久化保存至本地 `queue.sqlite3` 与 `pending_links.txt`。
 - **可选后台预解析 & 解析后自动删链**：预解析功能默认关闭，关闭后完全隐藏相关操作按钮，保持极简直线流程；无论后台预解析还是主界面正式解析成功，都会自动删除对应的原分享链接。
-- **解析成功后彻底取消收藏（可选自动 + 一键手动 + 防风控限速）**：支持勾选「解析成功后自动彻底取消收藏」（默认关闭），亦提供「一键彻底取消收藏」与单条取消/忽略按钮；内置基点视频保护锁，底层受 `UnfavoriteRateLimiter` 严格限速（每条 `1s + 随机 0~3s`，任意 3 秒滑动窗口内最多处理 3 条），遇到风控头、HTTP 403/429 或验证提示时立即自动熔断暂停。
+- **获取链接后立即取消收藏（可选自动 + 一键手动 + 防风控限速）**：
+  - 获取到新收藏分享链接并保存本地后，立即加入「待取消」队列（无需等待正式解析完成），同时原分享链接仍保留在本地待解析队列中，正式解析成功后再自动删链。
+  - 支持勾选「获取链接后自动取消收藏」（默认关闭），「5. 待取消」分区与「一键取消收藏」手动按钮始终可见，随时可批量或单条执行取消收藏。
+  - **保留已设置的基点视频**：只要用户指定的基点视频仍在收藏夹中，每次扫描均保持基点不变（不再覆盖为最新视频）；仅当基点被用户自行从收藏夹删除时，才平滑回落至下方的滚动水位视频。
+  - 底层优先调用抖音页面原生 `window.axiosInstance`（自动附带 `uifid`、`webid`、`bdms` 签名等认证与防伪头，异常时回退至 XHR）发送 `/aweme/v1/web/aweme/collect/`（`action=0`），受 `UnfavoriteRateLimiter` 严格限速（每条 `1s + 随机 0~3s`，任意 3 秒滑动窗口内最多处理 3 条），遇到风控头、HTTP 403/429 或验证提示时立即自动熔断暂停。
 
 ### 2. Windows x64 完整适配与主程序增强
 - **Windows 自包含构建**：新增 WebView2 / WinForms 桌面壳、原生 `user32` 剪贴板读写、`CREATE_NO_WINDOW` 消除子进程黑框闪烁、内置 `ffmpeg.exe` 视频首帧预览，以及完整的 PyInstaller 封包与自检脚本（`--runtime-probe`、`--loopback-probe`、`--parser-assistant`）。
@@ -25,13 +29,13 @@
 
 ## 本版验证
 
-- Python 回归测试 **106 passed, 3 skipped**（覆盖核心解析、断点续传、安全防护、桌面桥接及收藏监控插件全流程与风控限速）。
+- Python 回归测试 **107 passed, 3 skipped**（覆盖核心解析、断点续传、安全防护、桌面桥接及收藏监控插件基点保留、获取链接即取消收藏与风控限速）。
 - 前端检查：`node --check assets/app-core.js assets/app.js assets/plugin.js` 与 `node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs` 全部通过。
 - Windows 自包含产物通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告）。
 
 ## 发行与校验说明
 
-- Windows 发行包：`short-video-picker-v2.12.1-windows-x64.zip`（57,014,183 字节）
-- SHA-256：`ae691c3a3b4c2dfcb9e061e8bd553318ba2276fb882e8f4c0497c67ccbf315a7`
-- 校验命令（PowerShell）：`Get-FileHash .\short-video-picker-v2.12.1-windows-x64.zip -Algorithm SHA256`（与附件 `SHA256SUMS.txt` 比对）。
+- Windows 发行包：`short-video-picker-v2.12.2-windows-x64.zip`（57,016,420 字节）
+- SHA-256：`eb6e83bb00f33768f538239738a2e435e7c140f1b295827ed4ed2acd0db50179`
+- 校验命令（PowerShell）：`Get-FileHash .\short-video-picker-v2.12.2-windows-x64.zip -Algorithm SHA256`（与附件 `SHA256SUMS.txt` 比对）。
 - Windows 包未做代码签名，首次运行可能触发 SmartScreen 提示，核对来源与 SHA-256 后选择「更多信息 → 仍要运行」即可。
