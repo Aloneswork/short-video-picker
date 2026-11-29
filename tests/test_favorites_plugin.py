@@ -1,0 +1,551 @@
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+
+from desktop import PickerApi
+from platform_support import IS_WINDOWS
+from plugins.douyin_favorites import (
+    ALL_FAVORITES_FOLDER_ID,
+    BLOCKED_MEDIA_PATTERNS,
+    DEFAULT_POLL_INTERVAL_MINUTES,
+    SILENT_NO_AUTOPLAY_SCRIPT,
+    DouyinFavoritesPlugin,
+    DouyinSilentBrowser,
+    FavoriteVideo,
+    UnfavoriteRateLimiter,
+    build_parseable_douyin_url,
+    compute_incremental_additions,
+    parse_aweme_list_payload,
+    parse_collects_list_payload,
+)
+
+
+class _FakeBrowser:
+    """In-memory stand-in for DouyinSilentBrowser to test plugin workflows offline."""
+
+    def __init__(
+        self,
+        profile_dir: Path,
+        *,
+        headless: bool = True,
+        folders: list[dict] | None = None,
+        videos: list[FavoriteVideo] | None = None,
+        logged_in: bool = True,
+        account_name: str = "测试用户",
+    ) -> None:
+        self.profile_dir = profile_dir
+        self.headless = headless
+        self._folders = folders or []
+        self._videos = videos or []
+        self._logged_in = logged_in
+        self._account_name = account_name
+        self.started = False
+        self.closed = False
+
+    def start(self, initial_url: str = "about:blank") -> None:
+        self.started = True
+
+    def close(self) -> None:
+        self.closed = True
+
+    def fetch_folders_and_profile(self, *, stop_event=None) -> dict:
+        return {
+            "logged_in": self._logged_in,
+            "account_name": self._account_name,
+            "folders": list(self._folders),
+        }
+
+    def fetch_folder_videos(
+        self,
+        *,
+        collects_id: str,
+        folder_name: str = "",
+        stop_at_ids=None,
+        max_items: int = 80,
+        stop_event=None,
+    ) -> dict:
+        return {
+            "logged_in": self._logged_in,
+            "account_name": self._account_name,
+            "folder_opened": True,
+            "videos": list(self._videos[:max_items]),
+        }
+
+    def unfavorite_videos(
+        self,
+        targets,
+        *,
+        rate_limiter=None,
+        stop_event=None,
+        on_item_result=None,
+    ) -> dict:
+        succeeded = 0
+        for entry in targets:
+            if stop_event and stop_event.is_set():
+                break
+            if rate_limiter and not rate_limiter.wait_for_slot(stop_event):
+                break
+            succeeded += 1
+            if on_item_result:
+                on_item_result(entry["aweme_id"], True, "")
+        return {
+            "logged_in": self._logged_in,
+            "succeeded": succeeded,
+            "failed": 0,
+            "risk_aborted": False,
+            "message": f"已彻底取消收藏 {succeeded} 条。",
+        }
+
+
+class FavoritesPluginTests(unittest.TestCase):
+    def test_default_disabled_and_follows_main_app_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dir = Path(tmp) / "plugin"
+            plugin = DouyinFavoritesPlugin(plugin_dir=plugin_dir)
+            try:
+                state = plugin.get_state()
+                self.assertFalse(state["enabled"])
+                self.assertFalse(state["auto_preparse"])
+                self.assertFalse(state["auto_unfavorite"])
+                self.assertEqual(state["poll_interval_minutes"], DEFAULT_POLL_INTERVAL_MINUTES)
+                self.assertFalse(state["monitor_running"])
+
+                # Starting when disabled must remain completely inert.
+                plugin.start_if_enabled()
+                self.assertFalse(plugin.get_state()["monitor_running"])
+
+                # Enabling starts the background monitor thread.
+                enabled_state = plugin.set_enabled(True)
+                self.assertTrue(enabled_state["enabled"])
+                self.assertTrue(enabled_state["monitor_running"])
+
+                # Disabling stops the background monitor thread cleanly.
+                disabled_state = plugin.set_enabled(False)
+                self.assertFalse(disabled_state["enabled"])
+                self.assertFalse(disabled_state["monitor_running"])
+
+                # Re-enable, shut down like main app exit, and verify restart follows saved state.
+                plugin.set_enabled(True)
+            finally:
+                plugin.shutdown()
+            self.assertFalse(plugin.get_state()["monitor_running"])
+
+            restarted = DouyinFavoritesPlugin(plugin_dir=plugin_dir)
+            try:
+                self.assertTrue(restarted.get_state()["enabled"])
+                self.assertFalse(restarted.get_state()["monitor_running"])
+                restarted.start_if_enabled()
+                self.assertTrue(restarted.get_state()["monitor_running"])
+            finally:
+                restarted.shutdown()
+
+    def test_silent_browser_enforces_headless_mute_and_no_playback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile"
+            browser = DouyinSilentBrowser(profile, headless=True)
+            args = browser.launch_arguments("msedge.exe")
+            self.assertIn("--headless=new" if IS_WINDOWS else "--headless", args)
+            self.assertIn("--mute-audio", args)
+            self.assertIn("--disable-restore-session-state", args)
+            # Edge 151+ crashes on startup if --autoplay-policy is passed.
+            self.assertFalse(any(arg.startswith("--autoplay-policy=") for arg in args))
+            self.assertTrue(any(arg.startswith(f"--user-data-dir={profile}") for arg in args))
+            self.assertIn("*douyinvod.com*", BLOCKED_MEDIA_PATTERNS)
+            self.assertIn("*.mp4*", BLOCKED_MEDIA_PATTERNS)
+            self.assertIn("HTMLMediaElement.prototype.play", SILENT_NO_AUTOPLAY_SCRIPT)
+            self.assertIn("el.muted = true", SILENT_NO_AUTOPLAY_SCRIPT)
+            self.assertIn("el.pause()", SILENT_NO_AUTOPLAY_SCRIPT)
+
+            headed = DouyinSilentBrowser(profile, headless=False)
+            headed_args = headed.launch_arguments("msedge.exe", initial_url="https://www.douyin.com/")
+            self.assertIn("--new-window", headed_args)
+            self.assertIn("https://www.douyin.com/", headed_args)
+            self.assertIn("--mute-audio", headed_args)
+            if IS_WINDOWS:
+                self.assertIn("--edge-skip-compat-layer-relaunch", headed_args)
+            self.assertFalse(any(arg.startswith("--autoplay-policy=") for arg in headed_args))
+
+    def test_start_tolerates_windows_launcher_relaunch_exit_zero_when_cdp_comes_up(self):
+        from unittest.mock import MagicMock, patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile"
+            browser = DouyinSilentBrowser(profile, headless=False)
+            fake_proc = MagicMock()
+            # Launcher stub exits immediately with 0 after handing off to real Edge PID
+            fake_proc.poll.return_value = 0
+            fake_proc.returncode = 0
+
+            cdp_responses = ["", "", "ws://127.0.0.1:9999/devtools/browser/relaunch"]
+
+            with (
+                patch("plugins.douyin_favorites.BROWSERS", ("msedge.exe",)),
+                patch("plugins.douyin_favorites.os.path.exists", return_value=True),
+                patch.object(browser, "_terminate_orphaned_profile_browsers"),
+                patch("plugins.douyin_favorites.subprocess.Popen", return_value=fake_proc),
+                patch.object(browser, "_cdp_browser_ws", side_effect=cdp_responses),
+            ):
+                browser.start(initial_url="https://www.douyin.com/")
+                self.assertEqual(browser.process, fake_proc)
+
+            with patch.object(browser, "_cdp_browser_ws", return_value="ws://127.0.0.1:9999/devtools/browser/relaunch"):
+                self.assertTrue(browser.is_running())
+            with patch.object(browser, "_cdp_browser_ws", return_value=""):
+                self.assertFalse(browser.is_running())
+
+    def test_douyin_payload_parsing_and_clean_parseable_urls(self):
+        collects_payload = {
+            "collects_list": [
+                {"collects_id_str": "7100001", "collects_name": "素材灵感", "total_number": 42},
+                {"collects_id": 7100002, "collects_name": "摄影构图", "total_number": 15},
+            ]
+        }
+        folders = parse_collects_list_payload(collects_payload)
+        self.assertEqual(len(folders), 2)
+        self.assertEqual(folders[0].collects_id, "7100001")
+        self.assertEqual(folders[0].name, "素材灵感")
+        self.assertEqual(folders[0].total_number, 42)
+
+        aweme_payload = {
+            "has_more": 1,
+            "aweme_list": [
+                {
+                    "aweme_id": "7411111111111111111",
+                    "aweme_type": 0,
+                    "desc": "海边日落延时",
+                    "author": {"nickname": "旅行记录"},
+                    "share_url": "https://www.iesdouyin.com/share/video/7411111111111111111/?u_code=secret",
+                },
+                {
+                    "aweme_id": "7422222222222222222",
+                    "aweme_type": 68,
+                    "desc": "胶片图集",
+                    "author": {"nickname": "胶片君"},
+                    "images": [{"url_list": ["https://example.com/1.jpg"]}],
+                },
+            ],
+        }
+        videos, has_more = parse_aweme_list_payload(aweme_payload)
+        self.assertTrue(has_more)
+        self.assertEqual(len(videos), 2)
+        self.assertEqual(videos[0].share_url, "https://www.douyin.com/video/7411111111111111111")
+        self.assertEqual(videos[1].share_url, "https://www.douyin.com/note/7422222222222222222")
+        self.assertEqual(
+            build_parseable_douyin_url("7433333333333333333", media_type="slides"),
+            "https://www.douyin.com/slides/7433333333333333333",
+        )
+
+    def test_incremental_baseline_and_deleted_baseline_watermark_protection(self):
+        def make(item_id: str) -> FavoriteVideo:
+            return FavoriteVideo(
+                aweme_id=item_id,
+                share_url=f"https://www.douyin.com/video/{item_id}",
+                title=f"视频 {item_id}",
+            )
+
+        # Normal incremental discovery above baseline v3
+        scanned = [make("500"), make("400"), make("300"), make("200"), make("100")]
+        new_items, hit, watermarks = compute_incremental_additions(scanned, "300", ["300", "200", "100"], set())
+        self.assertTrue(hit)
+        self.assertEqual([v.aweme_id for v in new_items], ["500", "400"])
+        self.assertEqual(watermarks[:5], ["500", "400", "300", "200", "100"])
+
+        # Suppose baseline 300 was deleted by user; watermark 200 prevents historical dump
+        scanned_after_delete = [make("600"), make("200"), make("100")]
+        new_items2, hit2, _ = compute_incremental_additions(
+            scanned_after_delete,
+            "300",
+            ["300", "200", "100"],
+            {"500", "400"},
+        )
+        self.assertTrue(hit2)
+        self.assertEqual([v.aweme_id for v in new_items2], ["600"])
+
+        # Seen IDs are never duplicated
+        new_items3, _, _ = compute_incremental_additions(
+            [make("600"), make("500"), make("200")],
+            "200",
+            ["200"],
+            {"600", "500"},
+        )
+        self.assertEqual(new_items3, [])
+
+    def test_incremental_save_preparse_deletes_share_link_and_consumes_to_workspace(self):
+        v_old = FavoriteVideo("7400000000000000001", "https://www.douyin.com/video/7400000000000000001", "旧视频", "作者A")
+        v_new1 = FavoriteVideo("7400000000000000002", "https://www.douyin.com/video/7400000000000000002", "新增视频1", "作者B")
+        v_new2 = FavoriteVideo("7400000000000000003", "https://www.douyin.com/note/7400000000000000003", "新增图文2", "作者C", "note")
+
+        current_videos = [v_new2, v_new1, v_old]
+
+        def factory(profile_dir, *, headless=True):
+            self.assertTrue(headless)
+            return _FakeBrowser(
+                profile_dir,
+                headless=headless,
+                folders=[{"collects_id": "9988", "name": "工作素材", "total_number": 3, "is_all": False}],
+                videos=current_videos,
+            )
+
+        def fake_parser(links: list[str]) -> list[dict]:
+            return [
+                {
+                    "source_url": link,
+                    "input_url": link,
+                    "page_url": link,
+                    "title": f"预解析标题 {idx + 1}",
+                    "author": "作者",
+                    "status": "ok",
+                    "items": [
+                        {
+                            "source_url": link,
+                            "page_url": link,
+                            "media_url": f"https://cdn.example.com/{idx + 1}.mp4",
+                            "kind": "video",
+                            "title": f"预解析标题 {idx + 1}",
+                            "suggested_name": f"video_{idx + 1}.mp4",
+                            "preview_url": "preview-cache://sample.jpg",
+                            "selected": True,
+                        }
+                    ],
+                }
+                for idx, link in enumerate(links)
+            ]
+
+        def fake_resolve(results: list[dict]) -> list[dict]:
+            resolved = []
+            for entry in results:
+                copied = dict(entry)
+                copied["items"] = [
+                    {**item, "preview_url": "http://127.0.0.1:9999/sample.jpg"}
+                    for item in entry.get("items") or []
+                ]
+                resolved.append(copied)
+            return resolved
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = DouyinFavoritesPlugin(
+                plugin_dir=Path(tmp) / "plugin",
+                resolve_preview_urls=fake_resolve,
+                browser_factory=factory,
+                parser_runner=fake_parser,
+            )
+            try:
+                # 1. Simulate logged-in state & select folder + baseline
+                plugin.store.update_state({"logged_in": True, "auto_preparse": False})
+                plugin.select_folder("9988", "工作素材")
+                plugin.set_baseline(v_old.aweme_id, title=v_old.title, snapshot_ids=[v_old.aweme_id])
+
+                # 2. Check now -> incrementally discovers v_new2 & v_new1 and writes pending_links.txt
+                check = plugin.check_now()
+                self.assertTrue(check["ok"])
+                self.assertEqual(check["new_count"], 2)
+                self.assertTrue(plugin.store.links_file_path.is_file())
+                raw_links = plugin.store.links_file_path.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(set(raw_links), {v_new1.share_url, v_new2.share_url})
+
+                # 3. Pre-parse pending items -> original share links are deleted immediately after parsing!
+                preparse = plugin.start_preparse()
+                self.assertTrue(preparse["ok"])
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    st = plugin.get_state()
+                    if not st["preparsing"] and st["preparsed_count"] == 2:
+                        break
+                    time.sleep(0.05)
+
+                st = plugin.get_state()
+                self.assertEqual(st["preparsed_count"], 2)
+                self.assertEqual(st["pending_count"], 0)
+                # Original share links file must be empty/removed once parsed!
+                self.assertFalse(plugin.store.links_file_path.exists())
+
+                # 4. User loads pre-parsed items to pick & save -> preview URLs resolved and queue cleared
+                consumed = plugin.consume_preparsed()
+                self.assertTrue(consumed["ok"])
+                self.assertEqual(len(consumed["results"]), 2)
+                self.assertEqual(
+                    consumed["results"][0]["items"][0]["preview_url"],
+                    "http://127.0.0.1:9999/sample.jpg",
+                )
+                self.assertEqual(plugin.get_state()["total_queue_count"], 0)
+            finally:
+                plugin.shutdown()
+
+    def test_picker_api_parse_completion_deletes_original_share_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = PickerApi(
+                history_path=Path(tmp) / "history.sqlite3",
+                settings_path=Path(tmp) / "settings.json",
+                plugin_dir=Path(tmp) / "plugin",
+            )
+            try:
+                initial = api.get_initial_state()
+                self.assertIn("plugin", initial)
+                self.assertFalse(initial["plugin"]["enabled"])
+
+                v1 = FavoriteVideo("7455555555555555551", "https://www.douyin.com/video/7455555555555555551", "作品1")
+                v2 = FavoriteVideo("7455555555555555552", "https://www.douyin.com/video/7455555555555555552", "作品2")
+                api._favorites_plugin.store.add_discovered_videos(
+                    [v1, v2],
+                    folder_id=ALL_FAVORITES_FOLDER_ID,
+                    folder_name="全部收藏",
+                )
+                self.assertEqual(api.plugin_get_state()["pending_count"], 2)
+                self.assertTrue(api._favorites_plugin.store.links_file_path.is_file())
+
+                # Simulate main app completing a parse job where v1 succeeds and v2 fails.
+                job_id = "testjob1"
+                api._parse_jobs[job_id] = {
+                    "done": True,
+                    "history_recorded": False,
+                    "results": [
+                        {
+                            "input_url": v1.share_url,
+                            "source_url": v1.share_url,
+                            "page_url": v1.share_url,
+                            "title": "作品1",
+                            "items": [{"media_url": "https://cdn.example.com/1.mp4", "kind": "video"}],
+                        },
+                        {
+                            "input_url": v2.share_url,
+                            "source_url": v2.share_url,
+                            "page_url": v2.share_url,
+                            "title": "作品2",
+                            "error_code": "DY-SECURITY-CHECK",
+                            "items": [],
+                        },
+                    ],
+                }
+                api._record_parse_job_history(job_id)
+
+                # v1 original share link is deleted; failed v2 remains for retry.
+                # Parsed v1 is tracked as an unfavorite candidate while auto_unfavorite is OFF.
+                st = api.plugin_get_state()
+                self.assertEqual(st["pending_count"], 1)
+                self.assertEqual([item["aweme_id"] for item in st["queue"]], [v2.aweme_id])
+                self.assertEqual(st["unfavorite_count"], 1)
+                self.assertEqual([item["aweme_id"] for item in st["unfavorite_queue"]], [v1.aweme_id])
+                remaining_links = api._favorites_plugin.store.links_file_path.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(remaining_links, [v2.share_url])
+            finally:
+                api.close()
+
+    def test_unfavorite_rate_limiter_enforces_delay_and_three_per_three_seconds_cap(self):
+        now = [0.0]
+        sleeps: list[float] = []
+
+        def fake_clock() -> float:
+            return now[0]
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        # Even with tiny random jitter, rate limiter must respect >=1s gap AND <=3 items in 3s.
+        jitters = iter([0.2, 0.1, 0.0, 2.5, 0.4])
+        limiter = UnfavoriteRateLimiter(
+            clock=fake_clock,
+            sleep_fn=fake_sleep,
+            uniform_fn=lambda _a, _b: next(jitters, 0.5),
+        )
+        acquired: list[float] = []
+        for _ in range(6):
+            self.assertTrue(limiter.wait_for_slot())
+            acquired.append(now[0])
+
+        # Every consecutive gap must be >= 1.0s and <= 4.0s
+        gaps = [acquired[i] - acquired[i - 1] for i in range(1, len(acquired))]
+        self.assertTrue(all(1.0 <= gap <= 4.05 for gap in gaps), gaps)
+        # In any 3-second sliding window, at most 3 items may be processed
+        for start in acquired:
+            in_window = [ts for ts in acquired if start <= ts < start + 3.0]
+            self.assertLessEqual(len(in_window), 3, f"Window from {start}: {in_window}")
+
+    def test_auto_and_manual_unfavorite_respects_baseline_protection(self):
+        unfavorited_ids: list[str] = []
+
+        class _TrackingBrowser(_FakeBrowser):
+            def unfavorite_videos(self, targets, *, rate_limiter=None, stop_event=None, on_item_result=None):
+                for entry in targets:
+                    unfavorited_ids.append(entry["aweme_id"])
+                    if on_item_result:
+                        on_item_result(entry["aweme_id"], True, "")
+                return {"logged_in": True, "succeeded": len(targets), "failed": 0, "risk_aborted": False, "message": "ok"}
+
+        fast_limiter = lambda: UnfavoriteRateLimiter(min_delay=0.0, max_jitter=0.0, sleep_fn=lambda _s: None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = DouyinFavoritesPlugin(
+                plugin_dir=Path(tmp) / "plugin",
+                browser_factory=lambda prof, *, headless=True: _TrackingBrowser(prof, headless=headless),
+                rate_limiter_factory=fast_limiter,
+            )
+            try:
+                plugin.store.update_state({"logged_in": True, "baseline_aweme_id": "7499999999999999999"})
+                v_base = FavoriteVideo("7499999999999999999", "https://www.douyin.com/video/7499999999999999999", "基点")
+                v_new = FavoriteVideo("7488888888888888881", "https://www.douyin.com/video/7488888888888888881", "新收藏")
+                plugin.store.add_discovered_videos([v_base, v_new], folder_id="__all__", folder_name="全部收藏")
+
+                # With auto_unfavorite OFF: parsing adds only v_new (never baseline) and waits for manual click
+                plugin.mark_links_parsed([v_base.share_url, v_new.share_url])
+                st = plugin.get_state()
+                self.assertEqual([item["aweme_id"] for item in st["unfavorite_queue"]], [v_new.aweme_id])
+                self.assertEqual(unfavorited_ids, [])
+
+                # Manual one-click unfavorite clears it
+                res = plugin.start_unfavorite()
+                self.assertTrue(res["ok"])
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and (plugin.get_state()["unfavoriting"] or plugin.get_state()["unfavorite_count"] > 0):
+                    time.sleep(0.05)
+                self.assertEqual(unfavorited_ids, [v_new.aweme_id])
+                self.assertEqual(plugin.get_state()["unfavorite_count"], 0)
+
+                # With auto_unfavorite ON: parsing automatically triggers thorough unfavorite
+                plugin.update_config(auto_unfavorite=True)
+                v_auto = FavoriteVideo("7488888888888888882", "https://www.douyin.com/video/7488888888888888882", "自动取消")
+                plugin.store.add_discovered_videos([v_auto], folder_id="__all__", folder_name="全部收藏")
+                plugin.mark_links_parsed([v_auto.share_url])
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and v_auto.aweme_id not in unfavorited_ids:
+                    time.sleep(0.05)
+                self.assertIn(v_auto.aweme_id, unfavorited_ids)
+                self.assertEqual(plugin.get_state()["unfavorite_count"], 0)
+            finally:
+                plugin.shutdown()
+
+    def test_frontend_includes_plugin_ui_and_csp_safe_script(self):
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "index.html").read_text(encoding="utf-8")
+        plugin_js = (root / "assets" / "plugin.js").read_text(encoding="utf-8")
+        css = (root / "assets" / "app.css").read_text(encoding="utf-8")
+        self.assertIn('id="plugin-button"', html)
+        self.assertNotIn('id="composer-plugin-entry"', html)
+        self.assertIn('class="plugin-button-label"', html)
+        self.assertIn('class="plugin-baseline-name"', html)
+        self.assertIn('id="plugin-popover"', html)
+        self.assertIn('id="plugin-enabled-toggle"', html)
+        self.assertIn('<input id="plugin-auto-preparse-toggle" type="checkbox">', html)
+        self.assertIn('id="plugin-auto-unfavorite-toggle"', html)
+        self.assertIn('id="plugin-unfavorite-now-btn"', html)
+        self.assertIn('id="plugin-unfavorite-section"', html)
+        self.assertIn('src="assets/plugin.js"', html)
+        self.assertNotIn("onload=", plugin_js)
+        self.assertNotIn("onerror=", plugin_js)
+        self.assertIn("plugin_consume_preparsed", plugin_js)
+        self.assertIn("plugin_start_unfavorite", plugin_js)
+        self.assertIn("!preparseEnabled", plugin_js)
+        self.assertIn("baselinePickerOpen", plugin_js)
+        self.assertNotIn("(${st.baseline_aweme_id})", plugin_js)
+        self.assertIn("-webkit-line-clamp:2", css)
+        self.assertIn(".plugin-popover", css)
+
+
+if __name__ == "__main__":
+    unittest.main()

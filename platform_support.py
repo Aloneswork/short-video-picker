@@ -217,6 +217,111 @@ def _read_windows_clipboard() -> tuple[bool, str, str]:
         user32.CloseClipboard()
 
 
+def write_clipboard_text(text: str) -> tuple[bool, str]:
+    """Write plain text to the system clipboard.
+
+    Returns ``(ok, message)`` so local WebView pages do not depend solely on
+    ``navigator.clipboard.writeText`` under ``file://``.
+    """
+    value = str(text or "")
+    if IS_WINDOWS:
+        return _write_windows_clipboard(value)
+    if IS_MACOS:
+        try:
+            completed = subprocess.run(
+                ["/usr/bin/pbcopy"],
+                input=value,
+                text=True,
+                capture_output=True,
+                timeout=3,
+            )
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+            return False, f"无法写入剪贴板：{exc}"
+        if completed.returncode != 0:
+            return False, "无法写入剪贴板，请手动复制。"
+        return True, ""
+    try:
+        completed = subprocess.run(
+            ["xclip", "-selection", "clipboard"],
+            input=value,
+            text=True,
+            capture_output=True,
+            timeout=3,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        return False, f"无法写入剪贴板：{exc}"
+    if completed.returncode != 0:
+        return False, "无法写入剪贴板，请手动复制。"
+    return True, ""
+
+
+def _write_windows_clipboard(text: str) -> tuple[bool, str]:
+    """Write CF_UNICODETEXT through user32 without extra dependencies."""
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+
+    raw = (text + "\0").encode("utf-16-le")
+    opened = False
+    for _ in range(8):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.05)
+    if not opened:
+        return False, "剪贴板正被其他程序占用，请稍后重试或手动复制。"
+    handle = None
+    try:
+        user32.EmptyClipboard()
+        handle = kernel32.GlobalAlloc(0x0002, len(raw))  # GMEM_MOVEABLE
+        if not handle:
+            return False, "无法分配剪贴板内存，请手动复制。"
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            kernel32.GlobalFree(handle)
+            handle = None
+            return False, "无法锁定剪贴板内存，请手动复制。"
+        try:
+            ctypes.memmove(pointer, raw, len(raw))
+        finally:
+            kernel32.GlobalUnlock(handle)
+        if not user32.SetClipboardData(13, handle):  # CF_UNICODETEXT
+            kernel32.GlobalFree(handle)
+            handle = None
+            return False, "无法写入剪贴板内容，请手动复制。"
+        # Once SetClipboardData succeeds, the system owns the memory handle.
+        handle = None
+        return True, ""
+    finally:
+        if handle:
+            kernel32.GlobalFree(handle)
+        user32.CloseClipboard()
+
+
+def open_folder_in_file_manager(folder: str | Path) -> tuple[bool, str]:
+    """Open an existing local directory in Explorer / Finder."""
+    target = Path(folder).expanduser()
+    if not target.is_dir():
+        return False, "保存目录不存在或尚未创建。"
+    try:
+        if IS_WINDOWS:
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        elif IS_MACOS:
+            subprocess.Popen(["/usr/bin/open", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+    except OSError as exc:
+        return False, f"无法打开文件夹：{exc}"
+    return True, ""
+
+
 def bundled_binary(name: str) -> str:
     """Locate a binary shipped inside the frozen application, if any."""
     roots: list[Path] = []

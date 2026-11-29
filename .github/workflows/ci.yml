@@ -45,15 +45,13 @@ jobs:
           export PYTHONPYCACHEPREFIX="$RUNNER_TEMP/short-video-picker-pycache"
           python -m py_compile \
             app.py app_config.py app_logging.py core.py desktop.py \
-            parser_assistant.py preview_cache.py public_browser.py
+            parser_assistant.py platform_support.py preview_cache.py public_browser.py \
+            plugins/douyin_favorites.py
 
       - name: Check JavaScript syntax
         run: |
-          python -c "import re,pathlib; html=pathlib.Path('index.html').read_text(encoding='utf-8'); pathlib.Path('.ci-frontend.js').write_text('\n'.join(re.findall(r'<script>(.*?)</script>', html, re.S)), encoding='utf-8')"
-          node --check .ci-frontend.js
-          rm -f .ci-frontend.js
-          node tests/test_hover_preview.mjs
-          node tests/test_selection_stream.mjs
+          node --check assets/app-core.js assets/app.js assets/plugin.js
+          node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs
 
       - name: Check release metadata and source cleanliness
         run: |

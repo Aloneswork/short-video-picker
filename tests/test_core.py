@@ -119,72 +119,89 @@ class CoreTests(unittest.TestCase):
         self.assertEqual([path for path in root.rglob(".DS_Store") if ignored_parts.isdisjoint(path.parts)], [])
 
     def test_frontend_uses_standard_thumbnail_ratios_and_marks_existing_media(self):
-        html = (Path(__file__).resolve().parents[1] / "index.html").read_text(encoding="utf-8")
-        self.assertIn(".media-grid { display:grid;", html)
-        self.assertIn("grid-auto-flow:dense; align-items:start;", html)
-        self.assertIn(".media.landscape .thumb-frame { aspect-ratio:8 / 5; }", html)
-        self.assertIn(".thumb-frame { position:relative; display:grid; place-items:center; aspect-ratio:3 / 4;", html)
-        self.assertIn(".thumb-main { position:absolute; z-index:1; inset:0; width:100%; height:100%; object-fit:contain; object-position:center center;", html)
-        self.assertIn(".thumb-blur { position:absolute;", html)
-        self.assertIn("object-fit:cover; object-position:center center; filter:blur(", html)
-        self.assertIn('class="selection-wash"', html)
-        self.assertIn('.media.checked .selection-wash { opacity:1; }', html)
-        self.assertIn('object-fit:contain; background:transparent; pointer-events:none;', html)
-        self.assertIn("border:2px solid var(--line)", html)
-        self.assertIn("transform:translateY(-2px)", html)
-        self.assertIn("existing?' is-existing':''", html)
-        self.assertIn(".media.is-existing.checked", html)
-        self.assertIn("item.media_url===result.media_url", html)
-        self.assertIn('id="link-count"', html)
-        self.assertIn("function updateLinkCount()", html)
-        self.assertIn(".source-title-text .story-chip", html)
-        self.assertIn("result.content_type==='story'", html)
-        self.assertIn('id="cancel-parse"', html)
-        self.assertIn('id="profile-mode"', html)
-        self.assertIn('id="profile-disclosure"', html)
-        self.assertIn("start_parse($('links').value,profileMode)", html)
-        self.assertIn("api().parse_status(jobId)", html)
-        self.assertIn("saved||existing ? ''", html)
-        self.assertNotIn("doneText = saved ? '已存' : '保存'", html)
-        self.assertNotIn(">已存<", html)
-        self.assertIn("async function retryOne(button)", html)
-        self.assertIn("state.results[group]=preserveItemState(retryResult(previous,status),previous)", html)
-        self.assertIn("oldSection.replaceWith(buildSourceSection(state.results[group],group))", html)
-        self.assertIn("window.scrollTo(0,scrollTop)", html)
-        self.assertIn("retryOne(retry)", html)
-        self.assertNotIn("请将该链接重新粘贴到输入框后再次解析", html)
-        self.assertIn('id="runtime-version"', html)
-        self.assertIn("initial.app_path", html)
-        self.assertIn(".save-bar { position:fixed; left:0; right:0; bottom:0;", html)
-        self.assertIn("border-radius:0; background:var(--panel); box-shadow:none;", html)
-        self.assertNotIn(".save-bar { position:sticky;", html)
-        self.assertIn("calc(var(--save-bar-height) + 24px)", html)
-        self.assertIn("new ResizeObserver(syncSaveBarHeight).observe(bar)", html)
-        self.assertIn('id="duplicate-details"', html)
-        self.assertIn("内容完全一致的重复项（SHA-256）", html)
-        self.assertIn('id="failure-details"', html)
-        self.assertIn("`已处理 ${completed}/${total}`", html)
-        self.assertIn("if (saved) pieces.push(`新保存 ${saved} 项`)", html)
-        self.assertIn("if (existing) pieces.push(`内容重复 ${existing} 项`)", html)
-        self.assertIn("if (failed) pieces.push(`失败 ${failed} 项`)", html)
-        self.assertNotIn("pieces.push(`新保存 ${saved} 项`,`内容重复 ${existing} 项`)", html)
-        self.assertIn("node.title=text", html)
-        self.assertIn('id="history-button"', html)
-        self.assertIn('id="history-popover"', html)
-        self.assertIn('id="history-search"', html)
-        self.assertIn('data-history-filter="success"', html)
-        self.assertIn('data-history-filter="failed"', html)
-        self.assertIn("bridge.get_parse_history", html)
-        self.assertIn("function syncResultPresence", html)
-        self.assertIn("bridge.set_result_presence(hasResults)", html)
-        self.assertIn("syncResultPresence();", html)
-        self.assertIn(".save-state { position:absolute; right:8px; bottom:8px;", html)
-        self.assertIn('class="preview-button"', html)
-        self.assertIn('id="media-preview" role="dialog" aria-modal="true"', html)
-        self.assertIn("if (preview) {", html)
-        self.assertIn("media.addEventListener('click',closeMediaPreview)", html)
-        self.assertIn("if (video) { video.pause(); video.removeAttribute('src'); video.load(); }", html)
-        self.assertIn("event.target===$('media-preview')", html)
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "index.html").read_text(encoding="utf-8")
+        css = (root / "assets" / "app.css").read_text(encoding="utf-8")
+        core_js = (root / "assets" / "app-core.js").read_text(encoding="utf-8")
+        app_js = (root / "assets" / "app.js").read_text(encoding="utf-8")
+        bundle = "\n".join([html, css, core_js, app_js])
+        self.assertIn('href="assets/app.css"', html)
+        self.assertIn('src="assets/app-core.js"', html)
+        self.assertIn('src="assets/app.js"', html)
+        self.assertIn('name="referrer" content="no-referrer"', html)
+        self.assertIn("Content-Security-Policy", html)
+        self.assertNotIn("onload=", bundle)
+        self.assertNotIn("onerror=", bundle)
+        self.assertIn(".media-grid { display:grid;", bundle)
+        self.assertIn("grid-auto-flow:dense; align-items:start;", bundle)
+        self.assertIn(".media.landscape .thumb-frame { aspect-ratio:8 / 5; }", bundle)
+        self.assertIn(".thumb-frame { position:relative; display:grid; place-items:center; aspect-ratio:3 / 4;", bundle)
+        self.assertIn(".thumb-main { position:absolute; z-index:1; inset:0; width:100%; height:100%; object-fit:contain; object-position:center center;", bundle)
+        self.assertIn(".thumb-blur { position:absolute;", bundle)
+        self.assertIn("object-fit:cover; object-position:center center; filter:blur(", bundle)
+        self.assertIn('class="selection-wash"', bundle)
+        self.assertIn('.media.checked .selection-wash { opacity:1; }', bundle)
+        self.assertIn('object-fit:contain; background:transparent; pointer-events:none;', bundle)
+        self.assertIn("border:2px solid var(--line)", bundle)
+        self.assertIn("transform:translateY(-2px)", bundle)
+        self.assertIn("existing ? ' is-existing' : ''", bundle)
+        self.assertIn(".media.is-existing.checked", bundle)
+        self.assertIn("item.media_url === result.media_url", bundle)
+        self.assertIn('id="link-count"', bundle)
+        self.assertIn("function updateLinkCount()", bundle)
+        self.assertIn(".source-title-text .story-chip", bundle)
+        self.assertIn("result.content_type === 'story'", bundle)
+        self.assertIn('id="cancel-parse"', bundle)
+        self.assertIn('id="cancel-download"', bundle)
+        self.assertIn('id="open-folder"', bundle)
+        self.assertIn('id="profile-mode"', bundle)
+        self.assertIn('id="profile-disclosure"', bundle)
+        self.assertIn("start_parse($('links').value, profileMode)", bundle)
+        self.assertIn("api().parse_status(jobId)", bundle)
+        self.assertIn("saved || existing ? ''", bundle)
+        self.assertNotIn("doneText = saved ? '已存' : '保存'", bundle)
+        self.assertNotIn(">已存<", bundle)
+        self.assertIn("async function retryOne(button)", bundle)
+        self.assertIn("state.results[group] = preserveItemState(retryResult(previous, status), previous)", bundle)
+        self.assertIn("oldSection.replaceWith(buildSourceSection(state.results[group], group))", bundle)
+        self.assertIn("window.scrollTo(0, scrollTop)", bundle)
+        self.assertIn("retryOne(retry)", bundle)
+        self.assertNotIn("请将该链接重新粘贴到输入框后再次解析", bundle)
+        self.assertIn('id="runtime-version"', bundle)
+        self.assertIn("initial.app_path", bundle)
+        self.assertIn(".save-bar { position:fixed; left:0; right:0; bottom:0;", bundle)
+        self.assertIn("border-radius:0; background:var(--panel); box-shadow:none;", bundle)
+        self.assertNotIn(".save-bar { position:sticky;", bundle)
+        self.assertIn("calc(var(--save-bar-height) + 24px)", bundle)
+        self.assertIn("new ResizeObserver(syncSaveBarHeight).observe(bar)", bundle)
+        self.assertIn('id="duplicate-details"', bundle)
+        self.assertIn("内容完全一致的重复项（SHA-256）", bundle)
+        self.assertIn('id="failure-details"', bundle)
+        self.assertIn("`已处理 ${completed}/${total}`", bundle)
+        self.assertIn("if (saved) pieces.push(`新保存 ${saved} 项`)", bundle)
+        self.assertIn("if (existing) pieces.push(`内容重复 ${existing} 项`)", bundle)
+        self.assertIn("if (failed) pieces.push(`失败 ${failed} 项`)", bundle)
+        self.assertNotIn("pieces.push(`新保存 ${saved} 项`,`内容重复 ${existing} 项`)", bundle)
+        self.assertIn("node.title = text", bundle)
+        self.assertIn('id="history-button"', bundle)
+        self.assertIn('id="history-popover"', bundle)
+        self.assertIn('id="history-search"', bundle)
+        self.assertIn('id="clear-history"', bundle)
+        self.assertIn('data-history-filter="success"', bundle)
+        self.assertIn('data-history-filter="failed"', bundle)
+        self.assertIn("bridge.get_parse_history", bundle)
+        self.assertIn("function syncResultPresence", bundle)
+        self.assertIn("bridge.set_result_presence(hasResults)", bundle)
+        self.assertIn("syncResultPresence();", bundle)
+        self.assertIn(".save-state { position:absolute; right:8px; bottom:8px;", bundle)
+        self.assertIn('class="preview-button"', bundle)
+        self.assertIn('id="media-preview" role="dialog" aria-modal="true"', bundle)
+        self.assertIn("if (preview) {", bundle)
+        self.assertIn("media.addEventListener('click', closeMediaPreview)", bundle)
+        self.assertIn("if (video) { video.pause(); video.removeAttribute('src'); video.load(); }", bundle)
+        self.assertIn("event.target === $('media-preview')", bundle)
+        self.assertIn("event.target.closest('button,input,select')", bundle)
+        self.assertIn("const body = okCount ? `${error}${classifiedMedia(result, group)}` : error;", bundle)
 
     def test_public_author_is_extracted_and_serialised(self):
         payload = {"author": {"nickname": "测试作者"}}
@@ -1890,6 +1907,217 @@ class PlatformSupportTests(unittest.TestCase):
                 patch("platform_support.shutil.which", return_value=None),
             ):
                 self.assertEqual(find_ffmpeg(), str(mirror / "bin" / binary_name))
+
+    def test_video_download_recovers_from_http_416_stale_partial(self):
+        from urllib.error import HTTPError
+
+        calls = []
+
+        class FullResponse:
+            status = 200
+            headers = {"Content-Length": "11"}
+
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def read(self, _size=-1):
+                if getattr(self, "done", False): return b""
+                self.done = True
+                return b"fresh-video"
+
+        def fake_urlopen(request, timeout=0):
+            calls.append(request.get_header("Range"))
+            if len(calls) == 1:
+                raise HTTPError(request.full_url, 416, "Range Not Satisfiable", {}, None)
+            return FullResponse()
+
+        media_url = "https://cdn.example.com/416-video.mp4"
+        resume_key = hashlib.sha256(media_url.encode()).hexdigest()[:20]
+        with tempfile.TemporaryDirectory() as folder:
+            partial = Path(folder) / f".short-video-picker-resume-{resume_key}.part"
+            partial.write_bytes(b"corrupted-oversized-partial")
+            item = MediaItem("source", "page", media_url, "video", suggested_name="恢复.mp4")
+            with patch("core.urlopen", side_effect=fake_urlopen):
+                result = download_item_with_details(item, folder)
+            self.assertEqual(Path(result["path"]).read_bytes(), b"fresh-video")
+        self.assertEqual(calls, ["bytes=27-", None])
+
+    def test_video_download_rejects_truncated_stream_against_content_length(self):
+        class TruncatedResponse:
+            status = 200
+            headers = {"Content-Length": "100"}
+
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def read(self, _size=-1):
+                if getattr(self, "done", False): return b""
+                self.done = True
+                return b"short"
+
+        with tempfile.TemporaryDirectory() as folder:
+            item = MediaItem("source", "page", "https://cdn.example.com/cut.mp4", "video", suggested_name="截断.mp4")
+            with patch("core.urlopen", return_value=TruncatedResponse()):
+                with self.assertRaisesRegex(OSError, "下载中断"):
+                    download_item_with_details(item, folder)
+            self.assertFalse((Path(folder) / "截断.mp4").exists())
+
+    def test_windows_reserved_device_filename_is_escaped(self):
+        import core
+
+        item = MediaItem("source", "page", "https://cdn.example.com/a.mp4", "video", suggested_name="CON.mp4")
+        self.assertEqual(core._safe_download_filename(item), "CON_media.mp4")
+
+    def test_native_windows_image_fallback_passes_paths_via_env_not_command(self):
+        import core
+
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env", {})
+            captured["creationflags"] = kwargs.get("creationflags")
+            return unittest.mock.Mock(returncode=0, stdout="", stderr="")
+
+        with (
+            patch.object(core, "IS_MACOS", False),
+            patch.object(core, "IS_WINDOWS", True),
+            patch("core.subprocess.run", side_effect=fake_run),
+        ):
+            core._convert_image_with_native_tool(
+                b"img",
+                r"C:\Users\O'Brien\out.jpg",
+                "https://cdn.example.com/a.jpg';calc.exe",
+                RuntimeError("no pillow"),
+            )
+        script = captured["cmd"][-1]
+        self.assertIn("$env:SVP_IMG_SRC", script)
+        self.assertIn("$env:SVP_IMG_DST", script)
+        self.assertNotIn("O'Brien", script)
+        self.assertNotIn("calc.exe", script)
+        self.assertEqual(captured["env"]["SVP_IMG_DST"], r"C:\Users\O'Brien\out.jpg")
+        self.assertTrue(captured["env"]["SVP_IMG_SRC"].endswith(".image"))
+
+    def test_diagnostic_bundle_redacts_user_paths_and_reads_utf8_logs(self):
+        import zipfile
+        import app_logging
+
+        with tempfile.TemporaryDirectory() as folder:
+            log_file = Path(folder) / "app.log"
+            log_file.write_text(
+                "2026-11-29 INFO 中文日志 C:\\Users\\AliceSecret\\Downloads\\a.mp4\n",
+                encoding="utf-8",
+            )
+            fake_diag = {
+                "ok": True,
+                "executable": r"C:\Users\AliceSecret\App\app.exe",
+                "log_path": str(log_file),
+                "preview_cache_path": r"C:\Users\AliceSecret\AppData\Local\cache",
+                "checks": [{"name": "Test", "ok": True, "level": "ok", "detail": "/Users/bobsecret/bin", "guidance": ""}],
+            }
+            with (
+                patch.object(app_logging, "ACTIVE_LOG_PATH", log_file),
+                patch.object(app_logging, "runtime_diagnostics", return_value=fake_diag),
+            ):
+                archive = app_logging.export_diagnostic_bundle(folder)
+            with zipfile.ZipFile(archive) as bundle:
+                runtime_text = bundle.read("runtime.json").decode("utf-8")
+                log_text = bundle.read("logs/app-0.log").decode("utf-8")
+        self.assertNotIn("AliceSecret", runtime_text)
+        self.assertNotIn("bobsecret", runtime_text)
+        self.assertIn("中文日志", log_text)
+        self.assertNotIn("AliceSecret", log_text)
+
+    def test_media_bridge_rejects_loopback_and_link_local_urls(self):
+        for bad_url in ("http://127.0.0.1:8080/a.mp4", "http://localhost/a.mp4", "http://169.254.169.254/latest"):
+            with self.assertRaisesRegex(ValueError, "本机或链路本地"):
+                PickerApi._validated_media_value(
+                    {"source_url": "s", "page_url": "p", "media_url": bad_url, "kind": "video"}
+                )
+
+    def test_history_like_escapes_wildcards_deletes_and_csv_escapes_formulas(self):
+        with tempfile.TemporaryDirectory() as folder:
+            history_db = Path(folder) / "history.sqlite3"
+            api = PickerApi(history_path=history_db, settings_path=Path(folder) / "settings.json")
+            api._record_parse_history(
+                [
+                    {"source_url": "https://v.douyin.com/1/", "title": "100%好评", "items": [{"kind": "video"}]},
+                    {"source_url": "https://v.douyin.com/2/", "title": "=HYPERLINK(\"http://evil\")", "items": [{"kind": "video"}]},
+                ]
+            )
+            only_percent = api.get_parse_history(query="%")
+            self.assertEqual(len(only_percent["records"]), 1)
+            self.assertEqual(only_percent["records"][0]["title"], "100%好评")
+
+            self.assertEqual(PickerApi._safe_csv_cell("=SUM(A1)"), "'=SUM(A1)")
+            self.assertEqual(PickerApi._safe_csv_cell("普通文案"), "普通文案")
+
+            first_id = only_percent["records"][0]["id"]
+            deleted = api.delete_parse_history(first_id)
+            self.assertTrue(deleted["ok"])
+            self.assertEqual(api.get_parse_history()["total"], 1)
+
+            cleared = api.delete_parse_history(None)
+            self.assertTrue(cleared["ok"])
+            self.assertEqual(api.get_parse_history()["total"], 0)
+
+    def test_folder_preference_persists_across_instances(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target_dir = Path(folder) / "MyVideos"
+            target_dir.mkdir()
+            settings = Path(folder) / "settings.json"
+            fake_window = unittest.mock.Mock()
+            fake_window.create_file_dialog.return_value = [str(target_dir)]
+            with patch.object(desktop.webview, "windows", [fake_window]):
+                api1 = PickerApi(history_path=Path(folder) / "h.sqlite3", settings_path=settings)
+                self.assertEqual(api1.choose_folder(), str(target_dir))
+            api2 = PickerApi(history_path=Path(folder) / "h.sqlite3", settings_path=settings)
+            self.assertEqual(api2.get_initial_state()["folder"], str(target_dir.resolve()))
+
+    def test_preview_cache_prunes_stale_tmp_files_and_maps_webp_mime(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as folder:
+            cache_root = Path(folder)
+            stale_tmp = cache_root / ".abandoned.tmp"
+            stale_tmp.write_bytes(b"partial")
+            old_time = time.time() - 7200
+            os.utime(stale_tmp, (old_time, old_time))
+            with patch.object(preview_cache, "PREVIEW_CACHE_DIR", cache_root):
+                preview_cache.prune_preview_cache()
+            self.assertFalse(stale_tmp.exists())
+            self.assertEqual(preview_cache._PREVIEW_MIME_TYPES[".webp"], "image/webp")
+            self.assertEqual(preview_cache._PREVIEW_MIME_TYPES[".avif"], "image/avif")
+
+    def test_parse_watchdog_triggers_parser_timeout(self):
+        api = PickerApi()
+        job_id = "timeout-test"
+        api._parse_jobs[job_id] = {"done": False, "cancel_requested": False, "results": [], "completed": 0}
+        started_kill = __import__("threading").Event()
+
+        class StalledProcess:
+            def __init__(self):
+                self.stdin = unittest.mock.Mock()
+                self.stderr = unittest.mock.Mock()
+                self.stderr.read.return_value = ""
+
+            @property
+            def stdout(self):
+                started_kill.wait(timeout=2)
+                return iter([])
+
+            def wait(self, timeout=None):
+                return -15
+
+        process = StalledProcess()
+        with (
+            patch.object(desktop, "PARSE_IDLE_TIMEOUT_SECONDS", 0.05),
+            patch("desktop.subprocess.Popen", return_value=process),
+            patch.object(api, "_signal_parse_process", side_effect=lambda *_args: started_kill.set()),
+            patch.object(api, "_record_parse_job_history"),
+        ):
+            api._run_parse_job(job_id, ["https://www.douyin.com/video/7111111111111111111"])
+        status = api.parse_status(job_id)
+        self.assertTrue(status["done"])
+        self.assertEqual(status["error_code"], "PARSER-TIMEOUT")
 
 if __name__ == "__main__":
     unittest.main()

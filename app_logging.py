@@ -19,6 +19,7 @@ import zipfile
 
 from app_config import APP_BUILD, APP_VERSION
 from platform_support import (
+    CREATE_NO_WINDOW,
     IS_WINDOWS,
     app_data_dir,
     cache_dir,
@@ -38,20 +39,34 @@ CACHE_DIR = cache_dir()
 PREVIEW_CACHE_DIR = CACHE_DIR / "previews"
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
+_USER_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\Users\\[^\\/\s\"'<>]+|/Users/[^/\s\"'<>]+|/home/[^/\s\"'<>]+)",
+    re.I,
+)
 
 
 def redact_text(value: object) -> str:
-    """Remove signed queries and unrelated URL path details from log messages."""
+    """Remove signed queries, unrelated URL paths, and local user home paths."""
     text = str(value)
 
-    def replace(match: re.Match[str]) -> str:
+    def replace_url(match: re.Match[str]) -> str:
         raw = match.group(0)
         parsed = urlparse(raw)
         item = re.search(r"/(?:video|note|slides)/(\d{10,24})", parsed.path)
         path = f"/work/{item.group(1)}" if item else "/…"
         return f"{parsed.scheme}://{parsed.netloc}{path}"
 
-    return _URL_RE.sub(replace, text)
+    text = _URL_RE.sub(replace_url, text)
+    try:
+        home = str(Path.home())
+    except RuntimeError:
+        home = ""
+    if home:
+        for variant in {home, home.replace("\\", "/")}:
+            if variant:
+                text = re.sub(re.escape(variant), "~", text, flags=re.I if IS_WINDOWS else 0)
+    text = _USER_PATH_RE.sub("~", text)
+    return text
 
 
 class _PrivacyFilter(logging.Filter):
@@ -118,7 +133,12 @@ def _decode_tool_output(data: bytes) -> str:
 
 def _command_version(command: list[str]) -> str:
     try:
-        completed = subprocess.run(command, capture_output=True, timeout=4)
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            timeout=4,
+            creationflags=CREATE_NO_WINDOW,
+        )
     except (OSError, subprocess.SubprocessError):
         return ""
     output = _decode_tool_output(completed.stdout).strip() or _decode_tool_output(completed.stderr).strip()
@@ -233,21 +253,45 @@ def runtime_diagnostics() -> dict[str, object]:
     }
 
 
+def _redacted_diagnostics(raw: dict[str, object]) -> dict[str, object]:
+    """Return a copy of runtime diagnostics with local user paths redacted."""
+    redacted = dict(raw)
+    for key in ("executable", "log_path", "preview_cache_path"):
+        if key in redacted:
+            redacted[key] = redact_text(redacted[key])
+    checks = redacted.get("checks")
+    if isinstance(checks, list):
+        redacted["checks"] = [
+            {
+                **entry,
+                "detail": redact_text(entry.get("detail", "")),
+                "guidance": redact_text(entry.get("guidance", "")),
+            }
+            if isinstance(entry, dict)
+            else entry
+            for entry in checks
+        ]
+    return redacted
+
+
 def export_diagnostic_bundle(destination_dir: str | Path) -> Path:
     destination = Path(destination_dir).expanduser().resolve()
     destination.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     archive = destination / f"视频资源整理-诊断-{timestamp}.zip"
-    report = json.dumps(runtime_diagnostics(), ensure_ascii=False, indent=2)
+    report = json.dumps(_redacted_diagnostics(runtime_diagnostics()), ensure_ascii=False, indent=2)
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
         bundle.writestr("runtime.json", report)
         bundle.writestr(
             "README.txt",
-            "诊断包不包含 Cookie、浏览器配置或媒体文件。日志中的 URL 查询参数已脱敏。\n",
+            "诊断包不包含 Cookie、浏览器配置或媒体文件。日志中的 URL 查询参数与本地用户路径已脱敏。\n",
         )
         log_candidates = [ACTIVE_LOG_PATH]
         log_candidates.extend(sorted(ACTIVE_LOG_PATH.parent.glob("app.log.*")))
         for index, path in enumerate(log_candidates):
             if path.is_file():
-                bundle.writestr(f"logs/app-{index}.log", redact_text(path.read_text(errors="replace")))
+                bundle.writestr(
+                    f"logs/app-{index}.log",
+                    redact_text(path.read_text(encoding="utf-8", errors="replace")),
+                )
     return archive

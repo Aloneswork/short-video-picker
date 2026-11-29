@@ -32,6 +32,7 @@ except ImportError:  # Report the missing CDP transport through the normal runti
 
 from core import (
     LIVE_VIDEO_KEYS,
+    MAX_IMAGE_DOWNLOAD_BYTES,
     MediaItem,
     ParseResult,
     balanced_object,
@@ -148,9 +149,17 @@ class _CDP:
         while time.monotonic() < deadline:
             self.socket.settimeout(max(0.05, deadline - time.monotonic()))
             try:
-                message = json.loads(self.socket.recv())
+                raw_frame = self.socket.recv()
             except websocket.WebSocketTimeoutException:
                 break
+            except Exception as exc:
+                raise RuntimeError(f"浏览器连接中断：{exc}") from exc
+            if not raw_frame:
+                raise RuntimeError("浏览器连接已关闭。")
+            try:
+                message = json.loads(raw_frame)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("浏览器返回了无法解析的消息。") from exc
             if message.get("id") != call_id:
                 if message.get("method"):
                     self.events.append(message)
@@ -326,16 +335,16 @@ class PublicBrowser:
             return make_parse_error(source_url, page_url or source_url, "BROWSER-CONNECT", debug=debug, detail=str(exc))
         try:
             client.call("Page.enable")
-            client.call("Network.enable")
             try:
                 client.call("Page.navigate", {"url": navigation_url}, timeout=20)
             except TimeoutError:
                 # Chromium can continue and complete navigation even when the
                 # command acknowledgement is delayed by a busy public page.
                 debug.append("页面导航响应较慢，已继续等待实际页面内容。")
-            # Let navigation commit before inspecting the reusable target. An
-            # immediate query could otherwise observe the previous work.
-            time.sleep(3)
+            # Give navigation a brief moment to commit before polling DOM state;
+            # the polling loop below handles slower hydration without wasting 3s
+            # on every fast work page.
+            time.sleep(0.8)
             expected_js = json.dumps(expected_id)
             expression = """
                 JSON.stringify({
@@ -914,7 +923,10 @@ def _fetch_bytes(url: str, timeout: int = 14) -> bytes:
         },
     )
     with urlopen(request, timeout=timeout) as response:
-        return response.read()
+        data = response.read(MAX_IMAGE_DOWNLOAD_BYTES + 1)
+        if len(data) > MAX_IMAGE_DOWNLOAD_BYTES:
+            raise ValueError("预览图片超过大小限制。")
+        return data
 
 
 def _image_preview_and_hash(url: str) -> tuple[str, int | None]:
@@ -979,6 +991,7 @@ def _ffmpeg_grayscale_pixels(data: bytes) -> list[int]:
              "-vf", "scale=17:16,format=gray", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"],
             capture_output=True,
             timeout=15,
+            creationflags=CREATE_NO_WINDOW,
         )
         if completed.returncode != 0 or len(completed.stdout) < 272:
             raise RuntimeError("无法读取图片用于重复识别。")
@@ -1006,6 +1019,7 @@ def _video_preview_and_hash(url: str) -> tuple[str, int | None]:
             ],
             capture_output=True,
             timeout=20,
+            creationflags=CREATE_NO_WINDOW,
         )
     if completed.returncode != 0 or not completed.stdout:
         return "", None

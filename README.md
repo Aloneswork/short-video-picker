@@ -4,6 +4,7 @@
   <p>面向公开抖音分享链接的本地批量解析、筛选与下载工具。现已支持 Windows x64 与 macOS（Apple Silicon）。</p>
   <p>
     <a href="https://github.com/Aloneswork/short-video-picker/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Aloneswork/short-video-picker?display_name=tag&sort=semver"></a>
+    <a href="https://github.com/Aloneswork/short-video-picker/actions/workflows/ci-windows.yml"><img alt="Windows CI" src="https://img.shields.io/github/actions/workflow/status/Aloneswork/short-video-picker/ci-windows.yml?label=Windows%20CI"></a>
     <a href="https://github.com/Aloneswork/short-video-picker/actions/workflows/ci.yml"><img alt="macOS CI" src="https://img.shields.io/github/actions/workflow/status/Aloneswork/short-video-picker/ci.yml?label=macOS%20CI"></a>
     <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
     <img alt="Windows 10/11 x64" src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?logo=windows">
@@ -11,27 +12,37 @@
   </p>
 </div>
 
-当前发行版：**v2.9.0（Build 34）**。应用默认在本机处理输入、历史、缩略图和下载任务，不需要登录抖音，也不会导入浏览器 Cookie。只有用户主动开启“第三方主页”模式时，公开主页链接才会发送给 XiaoT API。
+当前发行版：**v2.12.1（Build 40）**。应用默认在本机处理输入、历史、缩略图和下载任务，不需要登录抖音，也不会导入浏览器 Cookie。只有用户主动开启“第三方主页”模式时，公开主页链接才会发送给 XiaoT API；只有用户主动开启内置的“抖音收藏监控插件”并扫码登录后，插件才会在独立目录保存插件登录态并后台隐式监控指定收藏夹。
 
 ![主界面：粘贴公开抖音分享内容并解析](assets/screenshots/main-window.png)
+
+## 支持平台
+
+| 平台 | 运行要求 | 发行形态 |
+| --- | --- | --- |
+| **Windows 10/11（x64）** | 系统自带 WebView2 Runtime + Microsoft Edge | GitHub Releases 提供开箱即用自包含压缩包（内置 Python 3.13 与 `ffmpeg.exe`） |
+| **macOS 12+（Apple Silicon / arm64）** | 系统 WebKit + Microsoft Edge（可选安装 `ffmpeg`） | 同一份源码，使用 `build_macos_app.sh` 本地构建 `视频资源整理.app` |
 
 ## 功能亮点
 
 - 单批最多处理 30 个输入链接，支持普通视频、图集、Live 图、`/slides/` 和匿名网页可见的“限时日常”。
 - 普通视频返回多个公开码率时可选择清晰度，默认使用可识别的最高码率。
-- 下载使用稳定 `.part` 文件断点续传；批量失败项可以直接重试。
+- 下载使用稳定 `.part` 文件断点续传（含 `HTTP 416` 自愈与截断校验）；支持记住保存目录、一键打开目录、随时取消保存与失败项重试。
 - 同名文件用 SHA-256 判断内容重复；同名但内容不同的文件会安全改名。
 - 缩略图使用限时、随机令牌的本机缓存地址，避免数 MB base64 数据在子进程与 WebView 间传输。
-- 最近 1000 条解析记录保存在本机，可搜索、筛选并导出 CSV 或 TXT。
-- 运行诊断可检查内置 Python、Pillow、WebView2 / WebKit、Edge 和 ffmpeg，并导出脱敏诊断包。
+- 最近 1000 条解析记录保存在本机，支持搜索、筛选、单条填入/删除、一键清空并导出 CSV（含防公式注入转义）或 TXT。
+- 运行诊断可检查内置 Python、Pillow、WebView2 / WebKit、Edge 和 ffmpeg，并导出 UTF-8 脱敏诊断包。
+- **抖音收藏监控附属插件（默认关闭）**：位于顶栏「收藏监控」入口，开启后随主程序自动启停；使用独立插件配置目录，后台无头静音禁播（拦截音视频流 + 覆写播放方法），每隔 10 分钟按用户指定的收藏夹与基点视频增量采集新增收藏链接；支持按需开启后台预解析（默认关闭，关闭时隐藏相关按钮）、解析成功后自动删除原分享链接，以及可选自动或一键彻底取消收藏（含基点保护与 `1s + 随机 0~3s`、任意 3 秒内最多 3 条的风控限速）。
 - 解析失败保留明确错误码，可对单条内容原位重新解析。
+
+> 完整版本变更记录见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
 
 ## 下载与安装
 
 从 [GitHub Releases](https://github.com/Aloneswork/short-video-picker/releases/latest) 下载：
 
 ```text
-视频资源整理-v2.9.0-windows-x64.zip      # Windows 10/11 x64
+视频资源整理-v2.12.1-windows-x64.zip      # Windows 10/11 x64
 ```
 
 macOS 产物由同一份源码构建（见“构建自包含应用”），本仓库的自动发布流程只产出 Windows 包；需要 macOS 包时在 Mac 上运行 `build_macos_app.sh`。
@@ -49,7 +60,7 @@ macOS 产物由同一份源码构建（见“构建自包含应用”），本�
 当前 Windows 包没有代码签名证书，首次运行可能触发 SmartScreen 提示。请核对文件来源后选择“更多信息 → 仍要运行”，不要关闭系统级安全保护。下载后可以校验 SHA-256：
 
 ```powershell
-Get-FileHash .\视频资源整理-v2.9.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\视频资源整理-v2.12.1-windows-x64.zip -Algorithm SHA256
 ```
 
 期望值见同一 Release 的 `SHA256SUMS.txt`。
@@ -85,6 +96,7 @@ macOS 产物仍由同一份源码构建，构建脚本和平台绑定都没有�
 | 轮转日志 | `%LOCALAPPDATA%\视频资源整理\logs\app.log` | `~/Library/Logs/视频资源整理/app.log` |
 | 解析历史 | `%LOCALAPPDATA%\视频资源整理\parse_history.sqlite3` | `~/Library/Application Support/视频资源整理/parse_history.sqlite3` |
 | 缩略图缓存 | `%LOCALAPPDATA%\视频资源整理\cache\previews` | `~/Library/Caches/视频资源整理/previews` |
+| 收藏监控插件数据（仅开启时） | `%LOCALAPPDATA%\视频资源整理\plugins\douyin_favorites\` | `~/Library/Application Support/视频资源整理/plugins/douyin_favorites/` |
 
 日志上限为 1 MB，保留 5 个备份；URL 查询参数和无关路径会脱敏。诊断包只包含运行环境摘要和脱敏日志，不包含 Cookie、浏览器配置或媒体文件。解析器使用系统临时目录下的独立 Edge 配置目录，解析结束即删除；被强制终止时残留的目录会在下次启动时清理。
 
@@ -131,11 +143,13 @@ python -m pytest -q -p no:cacheprovider
 
 ## 构建自包含应用
 
-Windows（输出 `dist.nosync\视频资源整理\` 与 `视频资源整理-v2.9.0-windows-x64.zip`）：
+Windows（输出 `dist.nosync\视频资源整理\` 与 `视频资源整理-v2.12.1-windows-x64.zip`）：
 
 ```powershell
-.\build_windows_app.ps1
+.\build_windows_app.cmd
 ```
+
+（若已放开 PowerShell 脚本执行策略，也可直接运行 `.\build_windows_app.ps1`。）
 
 macOS（输出 `dist.nosync/视频资源整理.app` 与对应 ZIP）：
 

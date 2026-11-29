@@ -1,6 +1,6 @@
 {
-  "version": "2.9.0",
-  "build": "34",
+  "version": "2.12.1",
+  "build": "40",
   "max_batch_links": 30,
   "history_limit": 1000
 }

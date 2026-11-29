@@ -49,7 +49,7 @@ python desktop.py
 Windows：
 
 ```powershell
-.\build_windows_app.ps1
+.\build_windows_app.cmd
 ```
 
 macOS：

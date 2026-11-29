@@ -22,6 +22,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '.')).Path
 Set-Location $Root
 
@@ -76,6 +77,13 @@ if (-not $SkipTests) {
     Write-Output '运行测试……'
     & $PythonBin -m pytest -q -p no:cacheprovider
     if ($LASTEXITCODE -ne 0) { throw '构建已停止：测试未通过。' }
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($nodeCmd) {
+        & $nodeCmd.Source --check assets/app-core.js assets/app.js assets/plugin.js
+        if ($LASTEXITCODE -ne 0) { throw '构建已停止：前端 JS 语法检查未通过。' }
+        & $nodeCmd.Source --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs
+        if ($LASTEXITCODE -ne 0) { throw '构建已停止：前端 JS 测试未通过。' }
+    }
 }
 
 & $PythonBin scripts/sync_release_metadata.py --check
@@ -101,8 +109,9 @@ New-Item -ItemType Directory -Path $RuntimeVendor, $StagingDist, $StagingWork -F
 if ($LASTEXITCODE -ne 0) { throw '构建已停止：第三方许可收集失败。' }
 
 # 封面首帧需要解码器；默认下载固定版本并校验 SHA-256，失败只降级不阻断构建。
+$FfmpegVersion = (& $PythonBin -c "import sys; sys.path.insert(0, 'scripts'); import fetch_windows_ffmpeg as m; print(m.FFMPEG_VERSION)").Trim()
 $FfmpegBinary = Join-Path $Root 'vendor\ffmpeg\bin\ffmpeg.exe'
-if (-not $SkipFfmpeg -and -not (Test-Path $FfmpegBinary)) {
+if (-not $SkipFfmpeg) {
     & $PythonBin scripts/fetch_windows_ffmpeg.py
     if ($LASTEXITCODE -ne 0) {
         Write-Warning 'ffmpeg 获取失败：本次构建不包含视频封面首帧能力。'
@@ -111,7 +120,7 @@ if (-not $SkipFfmpeg -and -not (Test-Path $FfmpegBinary)) {
 if (Test-Path $FfmpegBinary) {
     $FfmpegLicense = Join-Path $Root 'vendor\ffmpeg\LICENSE.txt'
     if (Test-Path $FfmpegLicense) {
-        Copy-Item -LiteralPath $FfmpegLicense -Destination (Join-Path $ReleaseLicenses 'ffmpeg-9.0.2-GPLv3-LICENSE.txt') -Force
+        Copy-Item -LiteralPath $FfmpegLicense -Destination (Join-Path $ReleaseLicenses "ffmpeg-$FfmpegVersion-GPLv3-LICENSE.txt") -Force
     }
     Write-Output "bundling ffmpeg: $FfmpegBinary"
 } else {
@@ -153,7 +162,7 @@ foreach ($stale in @($ARCHIVE, $CHECKSUM)) {
     if (Test-Path $stale) { Remove-Item -LiteralPath $stale -Force }
 }
 
-Compress-Archive -Path (Join-Path $FINAL_DIR '*') -DestinationPath $ARCHIVE -CompressionLevel Optimal -Force
+Compress-Archive -Path $FINAL_DIR -DestinationPath $ARCHIVE -CompressionLevel Optimal -Force
 
 $hash = (Get-FileHash -LiteralPath $ARCHIVE -Algorithm SHA256).Hash.ToLower()
 # UTF-8 without BOM: the archive name contains Chinese characters and checksum
@@ -166,12 +175,13 @@ $hash = (Get-FileHash -LiteralPath $ARCHIVE -Algorithm SHA256).Hash.ToLower()
 
 $verifyDir = Join-Path $StagingRoot 'zip-verify'
 Expand-Archive -LiteralPath $ARCHIVE -DestinationPath $verifyDir -Force
-if (-not (Test-Path (Join-Path $verifyDir '视频资源整理.exe'))) {
-    throw '发布已停止：ZIP 中没有检测到可执行文件。'
+$verifyAppDir = Join-Path $verifyDir '视频资源整理'
+if (-not (Test-Path (Join-Path $verifyAppDir '视频资源整理.exe'))) {
+    throw '发布已停止：ZIP 中没有检测到顶层目录与可执行文件。'
 }
 # PyInstaller 6 stores payload files in _internal; accept a flat layout too.
-$payloadDir = if (Test-Path (Join-Path $verifyDir '_internal')) { Join-Path $verifyDir '_internal' } else { $verifyDir }
-foreach ($required in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES\README.txt', 'index.html')) {
+$payloadDir = if (Test-Path (Join-Path $verifyAppDir '_internal')) { Join-Path $verifyAppDir '_internal' } else { $verifyAppDir }
+foreach ($required in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES\README.txt', 'index.html', 'assets\app.css', 'assets\app-core.js', 'assets\app.js', 'assets\plugin.js')) {
     if (-not (Test-Path (Join-Path $payloadDir $required))) {
         throw "发布已停止：ZIP 中没有检测到 $required。"
     }

@@ -13,6 +13,7 @@ fi
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 USE_LOCAL_VENDOR="${USE_LOCAL_VENDOR:-0}"
+SKIP_TESTS="${SKIP_TESTS:-0}"
 DIST="$ROOT/dist.nosync"
 FINAL_APP="$DIST/视频资源整理.app"
 STAGING_ROOT="$ROOT/.build-staging.nosync"
@@ -46,6 +47,13 @@ CHECKSUM="$DIST/SHA256SUMS.txt"
 if /usr/bin/pgrep -f "$FINAL_APP/Contents/MacOS/视频资源整理" >/dev/null 2>&1; then
   echo "构建已停止：请先退出正在运行的“视频资源整理”，再重新构建。" >&2
   exit 2
+fi
+if [[ "$SKIP_TESTS" != "1" ]]; then
+  "$PYTHON_BIN" -m pytest -q -p no:cacheprovider
+  if command -v node >/dev/null 2>&1; then
+    node --check "$ROOT/assets/app-core.js" "$ROOT/assets/app.js" "$ROOT/assets/plugin.js"
+    node --test "$ROOT/tests/test_hover_preview.mjs" "$ROOT/tests/test_selection_stream.mjs"
+  fi
 fi
 # 测试、探针或 Finder 都可能留下缓存与残留；发布构建前先清理源码树，
 # 再由 check_source_clean.sh 作最终门禁。
@@ -151,8 +159,8 @@ if find "$STAGING_APP" -type f \( -name '*.log' -o -name '.DS_Store' -o -path '*
   echo "构建已停止：应用包仍包含日志或无用命令副本。" >&2
   exit 3
 fi
-if [[ ! -f "$STAGING_APP/Contents/Resources/LICENSE" || ! -f "$STAGING_APP/Contents/Resources/THIRD_PARTY_NOTICES.md" || ! -f "$STAGING_APP/Contents/Resources/THIRD_PARTY_LICENSES/README.txt" ]]; then
-  echo "构建已停止：公开发行包缺少项目许可证或第三方许可声明。" >&2
+if [[ ! -f "$STAGING_APP/Contents/Resources/LICENSE" || ! -f "$STAGING_APP/Contents/Resources/THIRD_PARTY_NOTICES.md" || ! -f "$STAGING_APP/Contents/Resources/THIRD_PARTY_LICENSES/README.txt" || ! -f "$STAGING_APP/Contents/Resources/assets/app.css" || ! -f "$STAGING_APP/Contents/Resources/assets/app-core.js" || ! -f "$STAGING_APP/Contents/Resources/assets/app.js" ]]; then
+  echo "构建已停止：公开发行包缺少项目许可证或第三方许可声明或前端静态资源。" >&2
   exit 3
 fi
 

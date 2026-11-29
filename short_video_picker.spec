@@ -29,6 +29,10 @@ DATAS = [
     (str(ROOT / "assets" / "AppIcon.icns"), "assets"),
     (str(ROOT / "assets" / "app-icon.png"), "assets"),
     (str(ROOT / "assets" / "app-icon-macos.png"), "assets"),
+    (str(ROOT / "assets" / "app.css"), "assets"),
+    (str(ROOT / "assets" / "app-core.js"), "assets"),
+    (str(ROOT / "assets" / "app.js"), "assets"),
+    (str(ROOT / "assets" / "plugin.js"), "assets"),
 ]
 DATAS += collect_data_files("webview", subdir="js")
 
@@ -49,6 +53,7 @@ HIDDEN_IMPORTS = [
     "proxy_tools",
     "typing_extensions",
     "websocket",
+    "plugins.douyin_favorites",
     "webview.platforms.cocoa",
     "PIL",
     "PIL.Image",

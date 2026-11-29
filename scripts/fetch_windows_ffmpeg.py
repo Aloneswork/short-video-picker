@@ -53,9 +53,31 @@ def _download(url: str, destination: Path) -> str:
 def fetch(output: Path, force: bool = False) -> int:
     target = output / "bin" / "ffmpeg.exe"
     license_target = output / "LICENSE.txt"
+    version_marker = output / "VERSION.txt"
+    current_marker = version_marker.read_text(encoding="utf-8").strip() if version_marker.is_file() else ""
+    expected_marker = f"{FFMPEG_VERSION}:{FFMPEG_SHA256}"
     if target.is_file() and license_target.is_file() and not force:
-        print(f"ffmpeg 已存在，跳过下载：{target}")
-        return 0
+        if current_marker == expected_marker:
+            print(f"ffmpeg {FFMPEG_VERSION} 已存在且版本匹配，跳过下载：{target}")
+            return 0
+        if not current_marker:
+            import subprocess
+
+            try:
+                probe = subprocess.run(
+                    [str(target), "-version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                first_line = (probe.stdout or "").splitlines()[0] if probe.stdout else ""
+                if f"ffmpeg version {FFMPEG_VERSION}" in first_line:
+                    version_marker.write_text(expected_marker + "\n", encoding="utf-8")
+                    print(f"ffmpeg {FFMPEG_VERSION} 本地缓存有效，已补记版本标记：{target}")
+                    return 0
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     with tempfile.TemporaryDirectory() as folder:
         archive = Path(folder) / "ffmpeg.zip"
@@ -80,6 +102,7 @@ def fetch(output: Path, force: bool = False) -> int:
                 shutil.copyfileobj(source, destination, length=1024 * 1024)
             with bundle.open(members[license_name]) as source, license_target.open("wb") as destination:
                 shutil.copyfileobj(source, destination)
+            version_marker.write_text(expected_marker + "\n", encoding="utf-8")
 
     size = target.stat().st_size
     print(f"已放置 ffmpeg {FFMPEG_VERSION}：{target}（{size // (1024 * 1024)} MB）")

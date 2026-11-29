@@ -4,21 +4,50 @@ from dataclasses import dataclass, field
 import hashlib
 from io import BytesIO
 from html import unescape
+import ipaddress
 import json
 import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urljoin, urlparse, urlunparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from app_logging import configure_logging
-from platform_support import IS_MACOS, IS_WINDOWS
+from platform_support import CREATE_NO_WINDOW, IS_MACOS, IS_WINDOWS
 
 
 LOGGER = configure_logging("core")
+
+MAX_IMAGE_DOWNLOAD_BYTES = 50 * 1024 * 1024
+STALE_PARTIAL_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+class DownloadCancelledError(RuntimeError):
+    """Raised when a user cancels an active media download."""
+
+
+def is_disallowed_remote_host(url: str) -> bool:
+    """Reject loopback / link-local / unspecified hosts for remote media downloads."""
+    hostname = (urlparse(url).hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        return True
+    if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return bool(addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast)
 
 
 # The public share pages serve the same payload to desktop browsers. Matching
@@ -31,7 +60,7 @@ APP_UA = (
     "Chrome/126.0.0.0 Safari/537.36"
 )
 
-URL_RE = re.compile(r"https?://[^\s\"'<>]+")
+URL_RE = re.compile(r"https?://[^\s\"'<>，。；！？、（）【】《》\u4e00-\u9fff]+")
 MEDIA_EXT_RE = re.compile(
     r"https?://[^\s\"'<>]+?\.(?:mp4|mov|m4v|webm|jpg|jpeg|png|webp|heic)"
     r"(?:\?[^\s\"'<>]*)?",
@@ -861,14 +890,55 @@ def slugify(text: str) -> str:
     return text[:80].strip("._")
 
 
-def download_item_with_details(item: MediaItem, folder: str) -> dict[str, Any]:
+def _cleanup_stale_partials(folder: str) -> None:
+    """Remove abandoned resume partials older than STALE_PARTIAL_MAX_AGE_SECONDS."""
+    now = time.time()
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                if not (entry.name.startswith(".short-video-picker-resume-") and entry.name.endswith(".part")):
+                    continue
+                try:
+                    if now - entry.stat().st_mtime > STALE_PARTIAL_MAX_AGE_SECONDS:
+                        os.unlink(entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        return
+
+
+def _response_content_length(response: Any) -> int | None:
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("Content-Length") if hasattr(headers, "get") else None
+    if not raw:
+        return None
+    try:
+        value = int(str(raw).strip())
+        return value if value >= 0 else None
+    except ValueError:
+        return None
+
+
+def download_item_with_details(
+    item: MediaItem,
+    folder: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     """Download once and classify duplicates by file content, not filename.
 
     A pre-existing target name is only an exact duplicate when the fully saved
     bytes have the same SHA-256. Different content is kept under a stable
     work-ID/content-digest filename and remains a newly saved resource.
     """
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelledError("已取消保存。")
     os.makedirs(folder, exist_ok=True)
+    _cleanup_stale_partials(folder)
     filename = _safe_download_filename(item)
     path = os.path.join(folder, filename)
     temp_path = ""
@@ -881,8 +951,7 @@ def download_item_with_details(item: MediaItem, folder: str) -> dict[str, Any]:
             delete=False,
         ) as temp:
             temp_path = temp.name
-        os.unlink(temp_path)
-        _download_item_to_path(item, temp_path)
+        _download_item_to_path(item, temp_path, cancel_event=cancel_event)
         incoming_hash = _sha256_file(temp_path)
 
         if os.path.exists(path):
@@ -958,7 +1027,28 @@ def download_item_with_status(item: MediaItem, folder: str) -> tuple[str, bool]:
     return str(result["path"]), result["status"] == "saved"
 
 
-def _download_item_to_path(item: MediaItem, path: str) -> None:
+def _read_bounded(response: Any, max_bytes: int, cancel_event: threading.Event | None = None) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消保存。")
+        chunk = response.read(1024 * 256)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"图片文件超过大小限制（{max_bytes // (1024 * 1024)} MB）。")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _download_item_to_path(
+    item: MediaItem,
+    path: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
     headers = {
         "User-Agent": APP_UA,
         "Referer": item.page_url,
@@ -969,33 +1059,61 @@ def _download_item_to_path(item: MediaItem, path: str) -> None:
         if value:
             headers[key] = value
     if item.kind == "image":
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消保存。")
         request = Request(item.media_url, headers=headers)
         with urlopen(request, timeout=45) as response:
             # CDN images may be WEBP, AVIF or PNG.  Save a real JPEG so the
             # visible filename and file contents always agree.
-            _save_image_as_jpeg(response.read(), path, item.media_url)
+            payload = _read_bounded(response, MAX_IMAGE_DOWNLOAD_BYTES, cancel_event=cancel_event)
+            _save_image_as_jpeg(payload, path, item.media_url)
         return
 
     resume_key = hashlib.sha256(item.media_url.encode("utf-8", errors="ignore")).hexdigest()[:20]
     partial_path = os.path.join(os.path.dirname(path), f".short-video-picker-resume-{resume_key}.part")
-    resume_from = os.path.getsize(partial_path) if os.path.exists(partial_path) else 0
-    if resume_from:
-        headers["Range"] = f"bytes={resume_from}-"
-    request = Request(item.media_url, headers=headers)
-    try:
+
+    def attempt_video_download(allow_resume: bool) -> None:
+        req_headers = dict(headers)
+        resume_from = os.path.getsize(partial_path) if (allow_resume and os.path.exists(partial_path)) else 0
+        if resume_from:
+            req_headers["Range"] = f"bytes={resume_from}-"
+        request = Request(item.media_url, headers=req_headers)
         with urlopen(request, timeout=45) as response:
             status_value = getattr(response, "status", None)
             if status_value is None and hasattr(response, "getcode"):
                 status_value = response.getcode()
             status = int(status_value or 200)
             append = bool(resume_from and status == 206)
+            expected_length = _response_content_length(response)
+            received = 0
             with open(partial_path, "ab" if append else "wb") as output:
                 while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise DownloadCancelledError("已取消保存。")
                     chunk = response.read(1024 * 256)
                     if not chunk:
                         break
                     output.write(chunk)
+                    received += len(chunk)
+            if expected_length is not None and received < expected_length:
+                raise OSError(f"视频下载中断（仅收到 {received}/{expected_length} 字节），可重试断点续传。")
+
+    try:
+        try:
+            attempt_video_download(allow_resume=True)
+        except HTTPError as exc:
+            if exc.code == 416 and os.path.exists(partial_path):
+                try:
+                    os.unlink(partial_path)
+                except OSError:
+                    pass
+                attempt_video_download(allow_resume=False)
+            else:
+                raise
         os.replace(partial_path, path)
+    except DownloadCancelledError:
+        LOGGER.info("video_download_cancelled url=%s partial=%s", item.media_url, partial_path)
+        raise
     except Exception:
         LOGGER.exception("video_download_interrupted url=%s partial=%s", item.media_url, partial_path)
         raise
@@ -1047,6 +1165,8 @@ def _safe_download_filename(item: MediaItem) -> str:
             item.kind,
             source_url=f"{item.page_url} {item.source_url}",
         )
+    if stem.split(".", 1)[0].upper() in _WINDOWS_RESERVED_STEMS:
+        stem = f"{stem}_media"
     return f"{stem}{ext}"
 
 
@@ -1076,7 +1196,8 @@ def _save_image_as_jpeg(data: bytes, path: str, source_url: str) -> None:
 
 def _convert_image_with_native_tool(data: bytes, path: str, source_url: str, pillow_error: Exception) -> None:
     """Convert an image with the platform's own tooling when Pillow fails."""
-    suffix = os.path.splitext(urlparse(source_url).path)[1] or ".image"
+    raw_suffix = os.path.splitext(urlparse(source_url).path)[1].lower()
+    suffix = raw_suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", raw_suffix) else ".image"
     temp_path = ""
     try:
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp:
@@ -1090,18 +1211,23 @@ def _convert_image_with_native_tool(data: bytes, path: str, source_url: str, pil
                 timeout=30,
             )
         elif IS_WINDOWS:
+            # Pass paths via environment variables instead of interpolating into
+            # PowerShell source so apostrophes or untrusted suffixes can never
+            # break syntax or inject commands.
             script = (
                 "Add-Type -AssemblyName System.Drawing;"
-                f"$image=[System.Drawing.Image]::FromFile('{temp_path}');"
-                f"$image.Save('{path}',[System.Drawing.Imaging.ImageFormat]::Jpeg);"
-                "$image.Dispose()"
+                "$image=[System.Drawing.Image]::FromFile($env:SVP_IMG_SRC);"
+                "try { $image.Save($env:SVP_IMG_DST,[System.Drawing.Imaging.ImageFormat]::Jpeg) } "
+                "finally { $image.Dispose() }"
             )
+            env = {**os.environ, "SVP_IMG_SRC": temp_path, "SVP_IMG_DST": path}
             completed = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                 text=True,
                 capture_output=True,
                 timeout=30,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                env=env,
+                creationflags=CREATE_NO_WINDOW,
             )
         else:
             raise RuntimeError(f"图片转换为 JPG 失败：{pillow_error}")

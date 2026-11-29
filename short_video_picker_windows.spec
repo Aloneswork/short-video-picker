@@ -34,6 +34,10 @@ DATAS = [
     (str(RELEASE_LICENSES), "THIRD_PARTY_LICENSES"),
     (str(ROOT / "assets" / "AppIcon.ico"), "assets"),
     (str(ROOT / "assets" / "app-icon.png"), "assets"),
+    (str(ROOT / "assets" / "app.css"), "assets"),
+    (str(ROOT / "assets" / "app-core.js"), "assets"),
+    (str(ROOT / "assets" / "app.js"), "assets"),
+    (str(ROOT / "assets" / "plugin.js"), "assets"),
 ]
 DATAS += collect_data_files("webview", subdir="js")
 # Video covers need a decoder; the build script ships a pinned ffmpeg.exe so a
@@ -55,6 +59,7 @@ HIDDEN_IMPORTS = [
     "proxy_tools",
     "typing_extensions",
     "websocket",
+    "plugins.douyin_favorites",
     "PIL",
     "PIL.Image",
     "PIL.AvifImagePlugin",

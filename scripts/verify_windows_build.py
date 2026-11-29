@@ -77,6 +77,10 @@ def main() -> int:
         payload / "index.html",
         payload / "version.json",
         payload / "assets" / "AppIcon.ico",
+        payload / "assets" / "app.css",
+        payload / "assets" / "app-core.js",
+        payload / "assets" / "app.js",
+        payload / "assets" / "plugin.js",
     ]
     missing = [str(path) for path in required if not path.is_file()]
     if missing:

@@ -143,6 +143,7 @@ def _collect_profile_media(
     author = ""
     counts: list[int] = []
     errors: list[str] = []
+    stale_rounds = 0
     for _ in range(attempts):
         remaining = deadline - monotonic()
         if remaining <= 0:
@@ -159,6 +160,7 @@ def _collect_profile_media(
                 raise ValueError("资源列表格式无法识别")
             counts.append(len(values))
             author = author or str((payload.get("author") or {}).get("name") or "").strip()
+            before = len(collected)
             for value in values:
                 if not isinstance(value, dict):
                     continue
@@ -166,6 +168,12 @@ def _collect_profile_media(
                 if urlparse(media_url).scheme != "https":
                     continue
                 collected.setdefault(_profile_media_key(media_url), value)
+            if values and len(collected) == before:
+                stale_rounds += 1
+                if stale_rounds >= 2:
+                    break
+            else:
+                stale_rounds = 0
         except Exception as exc:  # noqa: BLE001 - partial third-party results remain useful.
             detail = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else str(exc)[:120]
             errors.append(detail or type(exc).__name__)
@@ -341,15 +349,6 @@ def parse_payload(
                     queue_preview(public_result)
                     return public_result
                 result = ensure_browser().parse_douyin(link, page_url)
-                if result.error_code in PUBLIC_SHARE_FALLBACK:
-                    first_result = result
-                    fallback = parse_douyin_share_fallback(link, page_url)
-                    if fallback is not None:
-                        result = fallback
-                        result.debug.insert(
-                            0,
-                            f"作品主页面返回 {first_result.error_code}，已自动改用官方公开分享页兜底。",
-                        )
                 if result.error_code in RETRY_WITH_FRESH_BROWSER:
                     first_code = result.error_code
                     result = reset_browser().parse_douyin(link, page_url)

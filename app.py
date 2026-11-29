@@ -8,14 +8,17 @@ from urllib.request import urlopen
 
 
 def _restore_standard_streams() -> None:
-    """Restore pipe-backed streams for a PyInstaller windowed child process."""
+    """Restore pipe-backed streams (or os.devnull) for a PyInstaller windowed process."""
     for name, descriptor, mode in (("stdin", 0, "r"), ("stdout", 1, "w"), ("stderr", 2, "w")):
         if getattr(sys, name) is not None:
             continue
         try:
             stream = os.fdopen(os.dup(descriptor), mode, encoding="utf-8", buffering=1)
         except OSError:
-            continue
+            try:
+                stream = open(os.devnull, mode, encoding="utf-8")
+            except OSError:
+                continue
         setattr(sys, name, stream)
     # The streaming JSON protocol between the shell and this helper is UTF-8 on
     # every platform. Windows would otherwise answer in the ANSI code page and

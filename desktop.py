@@ -34,10 +34,13 @@ from platform_support import (
     child_environment,
     child_process_options,
     downloads_dir,
+    open_folder_in_file_manager,
     read_clipboard_text,
     terminate_process_tree,
+    write_clipboard_text,
 )
 from preview_cache import PREVIEW_CACHE_SCHEME, PreviewServer
+from plugins.douyin_favorites import DouyinFavoritesPlugin
 
 BASE_DIR = resource_dir()
 VENDOR_DIR = BASE_DIR / "vendor"
@@ -52,21 +55,55 @@ ICON_PATH = (BASE_DIR / "assets" / ("AppIcon.ico" if IS_WINDOWS else "AppIcon.ic
 # hammering the CDN. Same-name files are still serialised by a per-name lock so
 # two saves for one resource cannot both decide the target is missing.
 DOWNLOAD_WORKERS = 4
+FINISHED_JOBS_RETAIN = 12
+PARSE_IDLE_TIMEOUT_SECONDS = 150
 if VENDOR_DIR.exists():
     sys.path.insert(0, str(VENDOR_DIR))
 
 import webview
 
-from core import PARSE_ERROR_CATALOG, MediaItem, download_item_with_details, extract_links
+from core import (
+    DownloadCancelledError,
+    MediaItem,
+    PARSE_ERROR_CATALOG,
+    download_item_with_details,
+    extract_links,
+    is_disallowed_remote_host,
+)
 
 
 LOGGER = configure_logging("desktop")
 MEDIA_ITEM_FIELDS = {field.name for field in fields(MediaItem)}
 ALLOWED_MEDIA_KINDS = {"video", "image"}
 ALLOWED_URL_SCHEMES = {"http", "https"}
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 _MAIN_WINDOW: Any = None
+_MAIN_HWND: int = 0
+
+
+def _active_window() -> Any:
+    windows = getattr(webview, "windows", None) or []
+    if windows:
+        return windows[0]
+    return _MAIN_WINDOW
+
+
+def _capture_main_hwnd() -> None:
+    """Capture the native WinForms HWND on the UI thread for safe background use."""
+    global _MAIN_HWND
+    if not IS_WINDOWS:
+        return
+    try:
+        form = getattr(_MAIN_WINDOW, "native", None)
+        handle = getattr(form, "Handle", None)
+        if handle is None:
+            return
+        to_int64 = getattr(handle, "ToInt64", None)
+        _MAIN_HWND = int(to_int64() if callable(to_int64) else handle)
+    except Exception:
+        return
 
 
 def _apply_dock_badge(label: str, only_when_inactive: bool = False) -> None:
@@ -86,8 +123,15 @@ def _apply_dock_badge(label: str, only_when_inactive: bool = False) -> None:
 def _flash_taskbar() -> None:
     """Flash the Windows taskbar button for a finished background job."""
     try:
-        form = getattr(_MAIN_WINDOW, "native", None)
-        if form is None:
+        hwnd = _MAIN_HWND
+        if not hwnd:
+            form = getattr(_MAIN_WINDOW, "native", None)
+            handle = getattr(form, "Handle", None)
+            if handle is None:
+                return
+            to_int64 = getattr(handle, "ToInt64", None)
+            hwnd = int(to_int64() if callable(to_int64) else handle)
+        if not hwnd:
             return
 
         class FLASHWINFO(ctypes.Structure):
@@ -99,7 +143,6 @@ def _flash_taskbar() -> None:
                 ("dwTimeout", ctypes.c_uint),
             ]
 
-        hwnd = int(form.Handle)
         info = FLASHWINFO(
             ctypes.sizeof(FLASHWINFO),
             hwnd,
@@ -139,10 +182,13 @@ class PickerApi:
         self,
         history_path: str | Path | None = None,
         preview_server: PreviewServer | None = None,
+        settings_path: str | Path | None = None,
+        plugin_dir: str | Path | None = None,
     ) -> None:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._parse_jobs: dict[str, dict[str, Any]] = {}
         self._parse_processes: dict[str, subprocess.Popen[str]] = {}
+        self._download_cancels: dict[str, threading.Event] = {}
         self._jobs_lock = threading.Lock()
         # A per-filename lock so a bulk save and a card save for the *same*
         # resource cannot race and make a duplicate before either one sees the
@@ -156,6 +202,59 @@ class PickerApi:
             if history_path is not None
             else app_data_dir() / "parse_history.sqlite3"
         )
+        self._history_initialized = False
+        self._history_lock = threading.Lock()
+        self._settings_path = (
+            Path(settings_path).expanduser()
+            if settings_path is not None
+            else app_data_dir() / "settings.json"
+        )
+        self._favorites_plugin = DouyinFavoritesPlugin(
+            plugin_dir=plugin_dir,
+            resolve_preview_urls=self._resolve_preview_urls,
+            on_new_items=lambda count: _schedule_dock_badge(str(count), only_when_inactive=True),
+        )
+
+    def start_plugins(self) -> None:
+        """Start any companion plugins the user has opted into."""
+        self._favorites_plugin.start_if_enabled()
+
+    @staticmethod
+    def _prune_finished_jobs(store: dict[str, dict[str, Any]], retain: int = FINISHED_JOBS_RETAIN) -> None:
+        finished = [key for key, value in store.items() if value.get("done")]
+        for stale_key in finished[:-retain] if len(finished) > retain else []:
+            store.pop(stale_key, None)
+
+    def _load_settings(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self._settings_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save_settings(self, updates: dict[str, Any]) -> None:
+        try:
+            current = self._load_settings()
+            current.update(updates)
+            self._settings_path.parent.mkdir(parents=True, exist_ok=True)
+            self._settings_path.write_text(
+                json.dumps(current, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            return
+
+    def _preferred_folder(self) -> str:
+        saved = str(self._load_settings().get("folder") or "").strip()
+        if saved:
+            try:
+                validated = self._validated_folder(saved)
+                candidate = Path(validated)
+                if candidate.is_dir() or candidate.parent.is_dir():
+                    return validated
+            except ValueError:
+                pass
+        return str(downloads_dir() / "ShortVideoPicker")
 
     def start_parse(self, text: str, profile_mode: bool = False) -> dict[str, Any]:
         links = extract_links(text)
@@ -187,6 +286,7 @@ class PickerApi:
         with self._jobs_lock:
             if any(not existing.get("done") for existing in self._parse_jobs.values()):
                 return self._parse_api_error("PARSE-BUSY")
+            self._prune_finished_jobs(self._parse_jobs)
             self._parse_jobs[job_id] = job
         _schedule_dock_badge("")
         threading.Thread(
@@ -245,8 +345,16 @@ class PickerApi:
             clauses.append("result_status IN ('failed', 'cancelled')")
         normalized_query = str(query or "").strip()
         if normalized_query:
-            clauses.append("(title LIKE ? OR author LIKE ? OR input_url LIKE ? OR source_url LIKE ?)")
-            pattern = f"%{normalized_query}%"
+            escaped = (
+                normalized_query.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            clauses.append(
+                "(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\' "
+                "OR input_url LIKE ? ESCAPE '\\' OR source_url LIKE ? ESCAPE '\\')"
+            )
+            pattern = f"%{escaped}%"
             parameters.extend([pattern, pattern, pattern, pattern])
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         try:
@@ -270,6 +378,30 @@ class PickerApi:
             "filter": normalized_filter,
         }
 
+    def delete_parse_history(self, record_id: int | None = None) -> dict[str, Any]:
+        """Delete one history record by ID, or clear all records when omitted."""
+        try:
+            connection = self._history_connection()
+            try:
+                with connection:
+                    if record_id is None:
+                        cursor = connection.execute("DELETE FROM parse_history")
+                    else:
+                        cursor = connection.execute("DELETE FROM parse_history WHERE id = ?", (int(record_id),))
+                deleted = max(0, int(cursor.rowcount or 0))
+            finally:
+                connection.close()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            return {"ok": False, "message": f"无法删除解析记录：{exc}"}
+        message = "已清空本地解析记录。" if record_id is None else "已删除该条解析记录。"
+        return {"ok": True, "deleted": deleted, "message": message}
+
+    @staticmethod
+    def _safe_csv_cell(value: Any) -> Any:
+        if isinstance(value, str) and value and value[0] in _CSV_FORMULA_PREFIXES:
+            return f"'{value}"
+        return value
+
     def export_parse_history(self, file_format: str = "csv") -> dict[str, Any]:
         normalized = str(file_format or "csv").lower()
         if normalized not in {"csv", "txt"}:
@@ -287,9 +419,12 @@ class PickerApi:
         except (OSError, sqlite3.Error) as exc:
             LOGGER.exception("history_export_read_failed")
             return {"ok": False, "message": f"无法读取解析记录：{exc}"}
+        window = _active_window()
+        if window is None:
+            return {"ok": False, "message": "窗口尚未就绪，无法打开保存对话框。"}
         suffix = ".csv" if normalized == "csv" else ".txt"
         default_name = f"视频资源整理-解析记录-{datetime.now():%Y%m%d-%H%M%S}{suffix}"
-        paths = webview.windows[0].create_file_dialog(
+        paths = window.create_file_dialog(
             webview.FileDialog.SAVE,
             directory=str(downloads_dir()),
             save_filename=default_name,
@@ -309,7 +444,9 @@ class PickerApi:
                 with target.open("w", encoding="utf-8-sig", newline="") as handle:
                     writer = csv.writer(handle)
                     writer.writerow(headers)
-                    writer.writerows(values)
+                    writer.writerows(
+                        tuple(self._safe_csv_cell(cell) for cell in row) for row in values
+                    )
             else:
                 with target.open("w", encoding="utf-8") as handle:
                     handle.write("\t".join(headers) + "\n")
@@ -325,7 +462,10 @@ class PickerApi:
         return runtime_diagnostics()
 
     def export_diagnostics(self) -> dict[str, Any]:
-        paths = webview.windows[0].create_file_dialog(
+        window = _active_window()
+        if window is None:
+            return {"ok": False, "message": "窗口尚未就绪，无法打开保存对话框。"}
+        paths = window.create_file_dialog(
             webview.FileDialog.FOLDER,
             directory=str(downloads_dir()),
         )
@@ -339,12 +479,16 @@ class PickerApi:
         return {"ok": True, "path": str(archive), "message": "诊断包已导出。"}
 
     def shutdown(self) -> None:
-        """Terminate active parser groups before the desktop process exits."""
+        """Terminate active parser groups, companion plugins, and downloads before exiting."""
+        self._favorites_plugin.shutdown()
         with self._jobs_lock:
             processes = list(self._parse_processes.values())
             for job in self._parse_jobs.values():
                 if not job.get("done"):
                     job["cancel_requested"] = True
+            cancels = list(self._download_cancels.values())
+        for event in cancels:
+            event.set()
         for process in processes:
             self._signal_parse_process(process, signal.SIGTERM)
 
@@ -358,27 +502,36 @@ class PickerApi:
         connection = sqlite3.connect(str(self._history_path), timeout=5)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout = 5000")
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS parse_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                parsed_at TEXT NOT NULL,
-                input_url TEXT NOT NULL,
-                source_url TEXT NOT NULL,
-                title TEXT NOT NULL DEFAULT '',
-                author TEXT NOT NULL DEFAULT '',
-                result_status TEXT NOT NULL,
-                error_code TEXT NOT NULL DEFAULT '',
-                item_count INTEGER NOT NULL DEFAULT 0,
-                content_type TEXT NOT NULL DEFAULT '',
-                content_label TEXT NOT NULL DEFAULT ''
-            )
-            """
-        )
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_parse_history_status ON parse_history(result_status, id DESC)"
-        )
-        connection.commit()
+        if not self._history_initialized:
+            with self._history_lock:
+                if not self._history_initialized:
+                    try:
+                        connection.execute("PRAGMA journal_mode = WAL")
+                    except sqlite3.Error:
+                        pass
+                    connection.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS parse_history (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            parsed_at TEXT NOT NULL,
+                            input_url TEXT NOT NULL,
+                            source_url TEXT NOT NULL,
+                            title TEXT NOT NULL DEFAULT '',
+                            author TEXT NOT NULL DEFAULT '',
+                            result_status TEXT NOT NULL,
+                            error_code TEXT NOT NULL DEFAULT '',
+                            item_count INTEGER NOT NULL DEFAULT 0,
+                            content_type TEXT NOT NULL DEFAULT '',
+                            content_label TEXT NOT NULL DEFAULT ''
+                        )
+                        """
+                    )
+                    connection.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_parse_history_status "
+                        "ON parse_history(result_status, id DESC)"
+                    )
+                    connection.commit()
+                    self._history_initialized = True
         return connection
 
     def _record_parse_history(
@@ -443,6 +596,16 @@ class PickerApi:
                 return
             job["history_recorded"] = True
             results = [dict(result) for result in (job.get("results") or [])]
+        succeeded_links = [
+            str(result.get("input_url") or result.get("source_url") or result.get("page_url") or "")
+            for result in results
+            if isinstance(result.get("items"), list) and result.get("items")
+        ]
+        if succeeded_links:
+            try:
+                self._favorites_plugin.mark_links_parsed(succeeded_links)
+            except Exception:
+                LOGGER.warning("favorites_plugin_cleanup_failed")
         try:
             self._record_parse_history(results)
         except (OSError, sqlite3.Error) as exc:
@@ -456,7 +619,28 @@ class PickerApi:
     def _run_parse_job(self, job_id: str, links: list[str], profile_mode: bool = False) -> None:
         process: subprocess.Popen[str] | None = None
         final_result: dict[str, Any] | None = None
+        stderr_chunks: list[str] = []
+        stderr_thread: threading.Thread | None = None
+        watchdog: threading.Timer | None = None
+        timed_out = threading.Event()
         stderr = ""
+
+        def reset_watchdog(active_process: subprocess.Popen[str]) -> None:
+            nonlocal watchdog
+            if watchdog is not None:
+                watchdog.cancel()
+            if PARSE_IDLE_TIMEOUT_SECONDS <= 0:
+                return
+
+            def on_timeout() -> None:
+                timed_out.set()
+                LOGGER.warning("parse_job_idle_timeout job=%s", job_id[:8])
+                self._signal_parse_process(active_process, signal.SIGTERM)
+
+            watchdog = threading.Timer(PARSE_IDLE_TIMEOUT_SECONDS, on_timeout)
+            watchdog.daemon = True
+            watchdog.start()
+
         try:
             LOGGER.info("parse_job_started job=%s links=%s", job_id[:8], len(links))
             parser_command = (
@@ -479,6 +663,25 @@ class PickerApi:
                 env=child_environment(),
                 **child_process_options(),
             )
+            if process.stderr is not None:
+                # Drain stderr concurrently so verbose child diagnostics cannot
+                # fill the OS pipe buffer and deadlock stdout streaming.
+                def drain_stderr(stream: Any) -> None:
+                    try:
+                        data = stream.read()
+                        if data:
+                            stderr_chunks.append(str(data)[-65536:])
+                    except OSError:
+                        return
+
+                stderr_thread = threading.Thread(
+                    target=drain_stderr,
+                    args=(process.stderr,),
+                    daemon=True,
+                    name=f"parse-stderr-{job_id[:8]}",
+                )
+                stderr_thread.start()
+            reset_watchdog(process)
             with self._jobs_lock:
                 self._parse_processes[job_id] = process
                 cancel_requested = bool(self._parse_jobs[job_id].get("cancel_requested"))
@@ -492,6 +695,7 @@ class PickerApi:
 
             if process.stdout is not None:
                 for raw_line in process.stdout:
+                    reset_watchdog(process)
                     try:
                         event = json.loads(raw_line)
                     except json.JSONDecodeError:
@@ -511,15 +715,24 @@ class PickerApi:
             except subprocess.TimeoutExpired:
                 self._signal_parse_process(process, signal.SIGKILL)
                 return_code = process.wait(timeout=5)
-            if process.stderr is not None:
-                stderr = process.stderr.read().strip()
-                if stderr:
-                    LOGGER.warning("parser_stderr job=%s detail=%s", job_id[:8], stderr[-1000:])
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=2)
+            stderr = "".join(stderr_chunks).strip()
+            if stderr:
+                LOGGER.warning("parser_stderr job=%s detail=%s", job_id[:8], stderr[-1000:])
 
             with self._jobs_lock:
                 cancelled = bool(self._parse_jobs[job_id].get("cancel_requested"))
             if cancelled:
                 self._finish_cancelled_parse(job_id, links)
+            elif timed_out.is_set():
+                self._finish_failed_parse(
+                    job_id,
+                    links,
+                    "PARSER-TIMEOUT",
+                    f"超过 {PARSE_IDLE_TIMEOUT_SECONDS} 秒无进展",
+                )
+                _schedule_dock_badge("1", only_when_inactive=True)
             elif final_result is not None and return_code == 0:
                 with self._jobs_lock:
                     truncated = bool(self._parse_jobs[job_id].get("truncated"))
@@ -546,10 +759,20 @@ class PickerApi:
                 cancelled = bool(self._parse_jobs[job_id].get("cancel_requested"))
             if cancelled:
                 self._finish_cancelled_parse(job_id, links)
+            elif timed_out.is_set():
+                self._finish_failed_parse(
+                    job_id,
+                    links,
+                    "PARSER-TIMEOUT",
+                    f"超过 {PARSE_IDLE_TIMEOUT_SECONDS} 秒无进展",
+                )
+                _schedule_dock_badge("1", only_when_inactive=True)
             else:
                 self._finish_failed_parse(job_id, links, "PARSER-CRASH", str(exc))
                 _schedule_dock_badge("1", only_when_inactive=True)
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
             with self._jobs_lock:
                 self._parse_processes.pop(job_id, None)
             self._record_parse_job_history(job_id)
@@ -652,9 +875,33 @@ class PickerApi:
             return {"ok": False, "text": "", "message": message or "无法读取剪贴板，请手动粘贴。"}
         return {"ok": True, "text": text}
 
+    def copy_text(self, text: str) -> dict[str, Any]:
+        """Write plain text to the system clipboard natively."""
+        ok, message = write_clipboard_text(text)
+        if not ok:
+            return {"ok": False, "message": message or "复制失败，请手动复制。"}
+        return {"ok": True}
+
     def choose_folder(self) -> str:
-        paths = webview.windows[0].create_file_dialog(webview.FileDialog.FOLDER)
-        return paths[0] if paths else ""
+        window = _active_window()
+        if window is None:
+            return ""
+        paths = window.create_file_dialog(webview.FileDialog.FOLDER)
+        chosen = paths[0] if paths else ""
+        if chosen:
+            try:
+                self._save_settings({"folder": self._validated_folder(chosen)})
+            except ValueError:
+                pass
+        return chosen
+
+    def open_folder(self, folder: str) -> dict[str, Any]:
+        try:
+            safe_folder = self._validated_folder(folder)
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc)}
+        ok, message = open_folder_in_file_manager(safe_folder)
+        return {"ok": ok, "message": message}
 
     def start_download(self, values: list[dict[str, Any]], folder: str) -> dict[str, Any]:
         if not values:
@@ -666,12 +913,22 @@ class PickerApi:
             safe_folder = self._validated_folder(folder)
         except ValueError as exc:
             return {"ok": False, "message": str(exc)}
+        self._save_settings({"folder": safe_folder})
         return self._start_job(safe_values, safe_folder)
 
-    def start_download_one(self, value: dict[str, Any], folder: str) -> dict[str, Any]:
-        if not folder:
-            return {"ok": False, "message": "请先选择保存位置。"}
-        return self.start_download([value], folder)
+    def cancel_download(self, job_id: str) -> dict[str, Any]:
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return {"ok": False, "message": "保存任务已失效。"}
+            if job.get("done"):
+                return {"ok": True, "message": "保存任务已经结束。"}
+            job["cancel_requested"] = True
+            job["current"] = "正在取消保存…"
+            cancel_event = self._download_cancels.get(job_id)
+        if cancel_event is not None:
+            cancel_event.set()
+        return {"ok": True, "message": "已请求取消保存。"}
 
     def retry_download(self, job_id: str, folder: str) -> dict[str, Any]:
         with self._jobs_lock:
@@ -688,6 +945,7 @@ class PickerApi:
 
     def _start_job(self, values: list[dict[str, Any]], folder: str) -> dict[str, Any]:
         job_id = uuid4().hex
+        cancel_event = threading.Event()
         job: dict[str, Any] = {
             "ok": True,
             "job_id": job_id,
@@ -696,6 +954,8 @@ class PickerApi:
             "saved": 0,
             "existing": 0,
             "failed": 0,
+            "cancelled": 0,
+            "cancel_requested": False,
             "renamed": 0,
             "current": "正在准备保存…",
             "done": False,
@@ -703,32 +963,69 @@ class PickerApi:
             "failed_values": [],
         }
         with self._jobs_lock:
+            self._prune_finished_jobs(self._jobs)
             self._jobs[job_id] = job
-        thread = threading.Thread(target=self._run_download_job, args=(job_id, values, folder), daemon=True)
+            self._download_cancels[job_id] = cancel_event
+        thread = threading.Thread(
+            target=self._run_download_job,
+            args=(job_id, values, folder, cancel_event),
+            daemon=True,
+        )
         thread.start()
         return {"ok": True, "job_id": job_id}
 
-    def _run_download_job(self, job_id: str, values: list[dict[str, Any]], folder: str) -> None:
+    def _run_download_job(
+        self,
+        job_id: str,
+        values: list[dict[str, Any]],
+        folder: str,
+        cancel_event: threading.Event,
+    ) -> None:
         workers = min(DOWNLOAD_WORKERS, len(values)) or 1
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="download") as pool:
-            for _ in pool.map(lambda value: self._download_one(job_id, value, folder), values):
-                pass
-        self._update_job(job_id, done=True, current="保存完成")
+        try:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="download") as pool:
+                for _ in pool.map(
+                    lambda value: self._download_one(job_id, value, folder, cancel_event),
+                    values,
+                ):
+                    pass
+        finally:
+            with self._jobs_lock:
+                self._download_cancels.pop(job_id, None)
+                no_active_downloads = not self._download_cancels
+            if no_active_downloads:
+                with self._name_locks_guard:
+                    self._name_locks.clear()
+            current_label = "已取消保存" if cancel_event.is_set() else "保存完成"
+            self._update_job(job_id, done=True, current=current_label)
 
-    def _download_one(self, job_id: str, value: dict[str, Any], folder: str) -> None:
+    def _download_one(
+        self,
+        job_id: str,
+        value: dict[str, Any],
+        folder: str,
+        cancel_event: threading.Event,
+    ) -> None:
         name = str(value.get("suggested_name") or "资源")
         media_url = str(value.get("media_url") or "")
-        self._update_job(job_id, current=name)
-        try:
-            item = MediaItem(**value)
-            with self._name_lock(folder, name):
-                details = download_item_with_details(item, folder)
-            outcome = str(details["status"])
-            result = {"name": name, "media_url": media_url, **details}
-        except Exception as exc:  # noqa: BLE001 - preserve per-item failure detail.
-            LOGGER.exception("download_failed name=%s url=%s", name, media_url)
-            outcome = "failed"
-            result = {"name": name, "media_url": media_url, "status": "failed", "error": str(exc)}
+        if cancel_event.is_set():
+            outcome = "cancelled"
+            result = {"name": name, "media_url": media_url, "status": "cancelled", "error": "已取消保存"}
+        else:
+            self._update_job(job_id, current=name)
+            try:
+                item = MediaItem(**value)
+                with self._name_lock(folder, name):
+                    details = download_item_with_details(item, folder, cancel_event=cancel_event)
+                outcome = str(details["status"])
+                result = {"name": name, "media_url": media_url, **details}
+            except DownloadCancelledError:
+                outcome = "cancelled"
+                result = {"name": name, "media_url": media_url, "status": "cancelled", "error": "已取消保存"}
+            except Exception as exc:  # noqa: BLE001 - preserve per-item failure detail.
+                LOGGER.exception("download_failed name=%s url=%s", name, media_url)
+                outcome = "failed"
+                result = {"name": name, "media_url": media_url, "status": "failed", "error": str(exc)}
         with self._jobs_lock:
             job = self._jobs[job_id]
             job[outcome] = int(job.get(outcome, 0)) + 1
@@ -736,7 +1033,7 @@ class PickerApi:
                 job["renamed"] = int(job.get("renamed", 0)) + 1
             job["completed"] += 1
             job["results"].append(result)
-            if outcome == "failed":
+            if outcome in {"failed", "cancelled"}:
                 job["failed_values"].append(value)
 
     def _name_lock(self, folder: str, name: str) -> threading.Lock:
@@ -755,14 +1052,93 @@ class PickerApi:
     def get_initial_state(self) -> dict[str, Any]:
         diagnostics = runtime_diagnostics()
         return {
-            "folder": str(downloads_dir() / "ShortVideoPicker"),
+            "folder": self._preferred_folder(),
             "version": APP_VERSION,
             "build": APP_BUILD,
             "app_path": _application_path(),
             "max_batch_links": MAX_BATCH_LINKS,
             "history_limit": HISTORY_LIMIT,
             "runtime": diagnostics,
+            "plugin": self._favorites_plugin.get_state(),
         }
+
+    # ── Douyin Favorites Companion Plugin Bridge ────────────────────────
+
+    def plugin_get_state(self) -> dict[str, Any]:
+        return self._favorites_plugin.get_state()
+
+    def plugin_set_enabled(self, enabled: bool) -> dict[str, Any]:
+        return self._favorites_plugin.set_enabled(bool(enabled))
+
+    def plugin_update_config(
+        self,
+        poll_interval_minutes: int | None = None,
+        auto_preparse: bool | None = None,
+        auto_unfavorite: bool | None = None,
+    ) -> dict[str, Any]:
+        return self._favorites_plugin.update_config(
+            poll_interval_minutes=poll_interval_minutes,
+            auto_preparse=auto_preparse,
+            auto_unfavorite=auto_unfavorite,
+        )
+
+    def plugin_start_login(self) -> dict[str, Any]:
+        return self._favorites_plugin.start_login()
+
+    def plugin_cancel_login(self) -> dict[str, Any]:
+        return self._favorites_plugin.cancel_login()
+
+    def plugin_logout(self) -> dict[str, Any]:
+        return self._favorites_plugin.logout()
+
+    def plugin_refresh_folders(self) -> dict[str, Any]:
+        return self._favorites_plugin.refresh_folders()
+
+    def plugin_select_folder(self, collects_id: str, folder_name: str = "") -> dict[str, Any]:
+        return self._favorites_plugin.select_folder(collects_id, folder_name)
+
+    def plugin_load_folder_videos(self, collects_id: str = "", limit: int = 40) -> dict[str, Any]:
+        return self._favorites_plugin.load_folder_videos(collects_id=collects_id, limit=limit)
+
+    def plugin_set_baseline(
+        self,
+        aweme_id_or_url: str,
+        title: str = "",
+        snapshot_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return self._favorites_plugin.set_baseline(
+            aweme_id_or_url,
+            title=title,
+            snapshot_ids=snapshot_ids,
+        )
+
+    def plugin_check_now(self) -> dict[str, Any]:
+        return self._favorites_plugin.check_now()
+
+    def plugin_preparse_items(self, aweme_ids: list[str] | None = None) -> dict[str, Any]:
+        return self._favorites_plugin.start_preparse(aweme_ids)
+
+    def plugin_consume_preparsed(self, aweme_ids: list[str] | None = None) -> dict[str, Any]:
+        return self._favorites_plugin.consume_preparsed(aweme_ids)
+
+    def plugin_mark_links_parsed(self, links: list[str]) -> dict[str, Any]:
+        deleted = self._favorites_plugin.mark_links_parsed(links)
+        return {"ok": True, "deleted": deleted, "state": self._favorites_plugin.get_state()}
+
+    def plugin_delete_queue_items(self, aweme_ids: list[str] | None = None) -> dict[str, Any]:
+        return self._favorites_plugin.delete_queue_items(aweme_ids)
+
+    def plugin_start_unfavorite(self, aweme_ids: list[str] | None = None) -> dict[str, Any]:
+        return self._favorites_plugin.start_unfavorite(aweme_ids)
+
+    def plugin_stop_unfavorite(self) -> dict[str, Any]:
+        return self._favorites_plugin.stop_unfavorite()
+
+    def plugin_delete_unfavorite_items(self, aweme_ids: list[str] | None = None) -> dict[str, Any]:
+        return self._favorites_plugin.delete_unfavorite_items(aweme_ids)
+
+    def plugin_open_storage_dir(self) -> dict[str, Any]:
+        return self._favorites_plugin.open_storage_dir()
 
     def _resolve_preview_urls(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
         output: list[dict[str, Any]] = []
@@ -805,6 +1181,8 @@ class PickerApi:
         media_url = str(copied.get("media_url") or "")
         if urlparse(media_url).scheme.lower() not in ALLOWED_URL_SCHEMES:
             raise ValueError("资源地址必须使用 http 或 https。")
+        if is_disallowed_remote_host(media_url):
+            raise ValueError("资源地址不能指向本机或链路本地地址。")
         copied["media_url"] = media_url
         copied["suggested_name"] = os.path.basename(str(copied.get("suggested_name") or ""))[:240]
         headers = copied.get("headers")
@@ -822,7 +1200,10 @@ class PickerApi:
                 if not isinstance(option, dict):
                     continue
                 option_url = str(option.get("url") or "")
-                if urlparse(option_url).scheme.lower() not in ALLOWED_URL_SCHEMES:
+                if (
+                    urlparse(option_url).scheme.lower() not in ALLOWED_URL_SCHEMES
+                    or is_disallowed_remote_host(option_url)
+                ):
                     continue
                 try:
                     bitrate = max(0, int(option.get("bitrate") or 0))
@@ -850,6 +1231,7 @@ def main() -> None:
     preview_server = PreviewServer()
     preview_server.start()
     api = PickerApi(preview_server=preview_server)
+    api.start_plugins()
     window = webview.create_window(
         "视频资源整理",
         url=INDEX_URL,
@@ -872,7 +1254,11 @@ def main() -> None:
 
     window.events.closed += close_resources
     debug_enabled = os.environ.get("SHORT_VIDEO_PICKER_WEBVIEW_DEBUG") == "1"
-    window.events.shown += lambda: LOGGER.info("webview_event shown")
+    def on_shown() -> None:
+        _capture_main_hwnd()
+        LOGGER.info("webview_event shown")
+
+    window.events.shown += on_shown
     window.events.before_load += lambda: LOGGER.info("webview_event before_load")
     window.events.loaded += lambda: LOGGER.info("webview_event loaded")
     if debug_enabled:
