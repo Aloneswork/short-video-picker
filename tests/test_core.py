@@ -1906,7 +1906,10 @@ class PlatformSupportTests(unittest.TestCase):
                 patch("platform_support.__file__", str(Path(folder) / "platform_support.py")),
                 patch("platform_support.shutil.which", return_value=None),
             ):
-                self.assertEqual(find_ffmpeg(), str(mirror / "bin" / binary_name))
+                found = find_ffmpeg()
+            # CI runners expose the same temp directory through its 8.3 short
+            # name, so compare file identities instead of strings.
+            self.assertTrue(os.path.samefile(found, mirror / "bin" / binary_name), found)
 
     def test_video_download_recovers_from_http_416_stale_partial(self):
         from urllib.error import HTTPError
