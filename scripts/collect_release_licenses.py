@@ -65,6 +65,12 @@ def python_license() -> Path:
                 candidate = directory / name
                 if candidate.is_file():
                     return candidate
+    # Some redistributed interpreters (CI tool caches) trim the install root.
+    # Keep a copy of the PSF license in the repository so a release build is
+    # never blocked by the interpreter layout.
+    bundled = ROOT / "licenses" / f"Python-{sys.version_info.major}.{sys.version_info.minor}-LICENSE.txt"
+    if bundled.is_file():
+        return bundled
     raise RuntimeError(f"未找到 Python 许可证：{sys.base_prefix}")
 
 
