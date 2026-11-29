@@ -1577,9 +1577,13 @@ class CoreTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "Homebrew paths exist only on macOS")
     def test_finder_launch_can_find_homebrew_ffmpeg(self):
         with (
-            patch("public_browser.shutil.which", return_value=None),
-            patch("public_browser.os.path.isfile", side_effect=lambda path: path == "/opt/homebrew/bin/ffmpeg"),
-            patch("public_browser.os.access", return_value=True),
+            patch("platform_support.bundled_binary", return_value=""),
+            patch("platform_support.shutil.which", return_value=None),
+            patch(
+                "platform_support.Path.is_file",
+                autospec=True,
+                side_effect=lambda path: str(path) == "/opt/homebrew/bin/ffmpeg",
+            ),
         ):
             self.assertEqual(_ffmpeg_path(), "/opt/homebrew/bin/ffmpeg")
 
