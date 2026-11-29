@@ -56,7 +56,7 @@ $VERSION = (& $PythonBin -c "import json; print(json.load(open('version.json', e
 $BUILD_NUMBER = (& $PythonBin -c "import json; print(json.load(open('version.json', encoding='utf-8'))['build'])").Trim()
 $DIST = Join-Path $Root 'dist.nosync'
 $FINAL_DIR = Join-Path $DIST '视频资源整理'
-$ARCHIVE_NAME = "视频资源整理-v$VERSION-windows-x64.zip"
+$ARCHIVE_NAME = "short-video-picker-v$VERSION-windows-x64.zip"
 $ARCHIVE = Join-Path $DIST $ARCHIVE_NAME
 $CHECKSUM = Join-Path $DIST 'SHA256SUMS.txt'
 

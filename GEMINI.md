@@ -8,7 +8,7 @@
 - **最新构建日期**：2026-11-29
 - **Windows x64 自包含封包**：
   - 应用目录：`dist.nosync/视频资源整理/视频资源整理.exe`
-  - 发行压缩包：`dist.nosync/视频资源整理-v2.12.1-windows-x64.zip`（57,014,183 字节）
+  - 发行压缩包：`dist.nosync/short-video-picker-v2.12.1-windows-x64.zip`（57,014,183 字节）
   - SHA-256：`ae691c3a3b4c2dfcb9e061e8bd553318ba2276fb882e8f4c0497c67ccbf315a7`（见 `dist.nosync/SHA256SUMS.txt`）
   - 自检结果：`--runtime-probe`、`--loopback-probe`、`--parser-assistant` 全部通过，运行时警告 0 项。
 - **测试基线**：

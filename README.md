@@ -42,7 +42,7 @@
 从 [GitHub Releases](https://github.com/Aloneswork/short-video-picker/releases/latest) 下载：
 
 ```text
-视频资源整理-v2.12.1-windows-x64.zip      # Windows 10/11 x64
+short-video-picker-v2.12.1-windows-x64.zip      # Windows 10/11 x64
 ```
 
 macOS 产物由同一份源码构建（见“构建自包含应用”），本仓库的自动发布流程只产出 Windows 包；需要 macOS 包时在 Mac 上运行 `build_macos_app.sh`。
@@ -60,7 +60,7 @@ macOS 产物由同一份源码构建（见“构建自包含应用”），本�
 当前 Windows 包没有代码签名证书，首次运行可能触发 SmartScreen 提示。请核对文件来源后选择“更多信息 → 仍要运行”，不要关闭系统级安全保护。下载后可以校验 SHA-256：
 
 ```powershell
-Get-FileHash .\视频资源整理-v2.12.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\short-video-picker-v2.12.1-windows-x64.zip -Algorithm SHA256
 ```
 
 期望值见同一 Release 的 `SHA256SUMS.txt`。
@@ -143,7 +143,7 @@ python -m pytest -q -p no:cacheprovider
 
 ## 构建自包含应用
 
-Windows（输出 `dist.nosync\视频资源整理\` 与 `视频资源整理-v2.12.1-windows-x64.zip`）：
+Windows（输出 `dist.nosync\视频资源整理\` 与 `short-video-picker-v2.12.1-windows-x64.zip`）：
 
 ```powershell
 .\build_windows_app.cmd

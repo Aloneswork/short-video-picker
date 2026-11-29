@@ -6,7 +6,7 @@
 
 ## 支持平台
 
-- **Windows 10 / 11（x64）**：提供开箱即用的自包含压缩包 `视频资源整理-v2.12.1-windows-x64.zip`（内置 Python 3.13 运行时、Pillow、pywebview 与 `ffmpeg.exe`，无需预装 Python 或 ffmpeg；界面基于系统 WebView2 Runtime，复杂作品页与插件扫描基于 Microsoft Edge）。
+- **Windows 10 / 11（x64）**：提供开箱即用的自包含压缩包 `short-video-picker-v2.12.1-windows-x64.zip`（内置 Python 3.13 运行时、Pillow、pywebview 与 `ffmpeg.exe`，无需预装 Python 或 ffmpeg；界面基于系统 WebView2 Runtime，复杂作品页与插件扫描基于 Microsoft Edge）。
 - **macOS 12+（Apple Silicon / arm64）**：由同一份源码维护（WebKit / PyObjC 后端与 `build_macos_app.sh` 均保持同步），可在 Mac 上直接从源码构建 `视频资源整理.app`。
 
 ## 本次主要更新（自 v2.8.6 以来）
@@ -31,7 +31,7 @@
 
 ## 发行与校验说明
 
-- Windows 发行包：`视频资源整理-v2.12.1-windows-x64.zip`（57,014,183 字节）
+- Windows 发行包：`short-video-picker-v2.12.1-windows-x64.zip`（57,014,183 字节）
 - SHA-256：`ae691c3a3b4c2dfcb9e061e8bd553318ba2276fb882e8f4c0497c67ccbf315a7`
-- 校验命令（PowerShell）：`Get-FileHash .\视频资源整理-v2.12.1-windows-x64.zip -Algorithm SHA256`（与附件 `SHA256SUMS.txt` 比对）。
+- 校验命令（PowerShell）：`Get-FileHash .\short-video-picker-v2.12.1-windows-x64.zip -Algorithm SHA256`（与附件 `SHA256SUMS.txt` 比对）。
 - Windows 包未做代码签名，首次运行可能触发 SmartScreen 提示，核对来源与 SHA-256 后选择「更多信息 → 仍要运行」即可。
