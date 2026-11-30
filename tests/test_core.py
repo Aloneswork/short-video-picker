@@ -130,6 +130,9 @@ class CoreTests(unittest.TestCase):
         self.assertIn('src="assets/app.js"', html)
         self.assertIn('name="referrer" content="no-referrer"', html)
         self.assertIn("Content-Security-Policy", html)
+        # pywebview 6.x creates window.pywebview.api methods with `new Function()`,
+        # which macOS WKWebView blocks unless script-src includes 'unsafe-eval'.
+        self.assertIn("script-src 'self' 'unsafe-inline' 'unsafe-eval'", html)
         self.assertNotIn("onload=", bundle)
         self.assertNotIn("onerror=", bundle)
         self.assertIn(".media-grid { display:grid;", bundle)
@@ -2125,6 +2128,103 @@ class PlatformSupportTests(unittest.TestCase):
         status = api.parse_status(job_id)
         self.assertTrue(status["done"])
         self.assertEqual(status["error_code"], "PARSER-TIMEOUT")
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX process group safety check")
+    def test_terminate_process_tree_never_signals_own_process_group(self):
+        import signal
+        import platform_support
+
+        fake_proc = unittest.mock.Mock()
+        fake_proc.pid = 999999
+        fake_proc.poll.return_value = None
+        with (
+            patch("platform_support.os.getpgid", return_value=os.getpgrp()),
+            patch("platform_support.os.killpg") as killpg_mock,
+        ):
+            platform_support.terminate_process_tree(fake_proc, force=False)
+        killpg_mock.assert_not_called()
+        fake_proc.send_signal.assert_called_once_with(signal.SIGTERM)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX session isolation check")
+    def test_public_browser_start_isolates_process_group_on_posix(self):
+        from public_browser import PublicBrowser
+
+        browser = PublicBrowser()
+        fake_proc = unittest.mock.Mock()
+        fake_proc.poll.return_value = None
+        try:
+            with (
+                patch("public_browser.BROWSERS", ("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",)),
+                patch("public_browser.os.path.exists", return_value=True),
+                patch("public_browser.cleanup_stale_browser_profiles"),
+                patch("public_browser.subprocess.Popen", return_value=fake_proc) as popen_mock,
+                patch.object(browser, "_request_json", return_value={"webSocketDebuggerUrl": "ws://127.0.0.1:9222/test"}),
+            ):
+                browser.start()
+            self.assertTrue(popen_mock.call_args.kwargs.get("start_new_session"))
+        finally:
+            browser.process = None
+            browser.close()
+
+    def test_canonical_douyin_url_rewrites_www_slides_to_iesdouyin_share_route(self):
+        from public_browser import _canonical_douyin_url
+
+        self.assertEqual(
+            _canonical_douyin_url("https://www.douyin.com/slides/7697841582628109480?foo=bar"),
+            "https://www.iesdouyin.com/share/slides/7697841582628109480/",
+        )
+        self.assertEqual(
+            _canonical_douyin_url("https://www.douyin.com/note/7697841582628109480?foo=bar"),
+            "https://www.douyin.com/note/7697841582628109480",
+        )
+        self.assertEqual(
+            _canonical_douyin_url("https://www.douyin.com/video/7697841582628109480?foo=bar"),
+            "https://www.douyin.com/video/7697841582628109480",
+        )
+
+    def test_preview_server_handles_burst_concurrent_thumbnail_requests(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from urllib.request import urlopen
+
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(preview_cache, "PREVIEW_CACHE_DIR", Path(folder)):
+                server = preview_cache.PreviewServer()
+                server.start()
+                try:
+                    self.assertGreaterEqual(server._server.request_queue_size, 128)
+                    ref = preview_cache.cache_preview(b"\xff\xd8\xff\xe0" + b"1" * 16384, ".jpg")
+                    url = server.resolve(ref)
+
+                    def fetch(_i):
+                        with urlopen(url, timeout=5) as response:
+                            return response.status, len(response.read())
+
+                    with ThreadPoolExecutor(max_workers=80) as pool:
+                        results = list(pool.map(fetch, range(80)))
+                    self.assertEqual(len(results), 80)
+                    self.assertTrue(all(status == 200 and size == 16388 for status, size in results))
+                finally:
+                    server.close()
+
+    def test_video_preview_falls_back_to_first_frame_when_poster_fails(self):
+        from public_browser import enrich_previews_and_duplicates
+
+        item = MediaItem(
+            source_url="https://www.douyin.com/video/7111111111111111111",
+            page_url="https://www.douyin.com/video/7111111111111111111",
+            media_url="https://v3.douyinvod.com/sample.mp4",
+            kind="video",
+            title="示例视频",
+            suggested_name="示例视频.mp4",
+            preview_url="https://p3.douyinpic.com/expired-poster.jpg",
+        )
+        with (
+            patch("public_browser._image_preview_and_hash", side_effect=OSError("403 Forbidden")),
+            patch("public_browser._video_preview_and_hash", return_value=("preview-cache://firstframe.jpg", 12345)) as ff_mock,
+        ):
+            enrich_previews_and_duplicates([item], [])
+        ff_mock.assert_called_once_with(item.media_url)
+        self.assertEqual(item.preview_url, "preview-cache://firstframe.jpg")
 
 if __name__ == "__main__":
     unittest.main()

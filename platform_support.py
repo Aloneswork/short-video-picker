@@ -119,7 +119,11 @@ def terminate_process_tree(process: subprocess.Popen, force: bool = False) -> No
 
     sig = signal.SIGKILL if force else signal.SIGTERM
     try:
-        os.killpg(os.getpgid(process.pid), sig)
+        pgid = os.getpgid(process.pid)
+        if pgid != os.getpgrp():
+            os.killpg(pgid, sig)
+        else:
+            process.send_signal(sig)
     except (ProcessLookupError, PermissionError, OSError):
         try:
             process.send_signal(sig)
@@ -385,8 +389,12 @@ def edge_candidates() -> list[str]:
                 output.append(str(candidate))
         return list(dict.fromkeys(output))
     if IS_MACOS:
-        candidate = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
-        return [candidate] if os.path.isfile(candidate) else [candidate]
+        candidates = [
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            str(Path.home() / "Applications" / "Microsoft Edge.app" / "Contents" / "MacOS" / "Microsoft Edge"),
+        ]
+        existing = [path for path in candidates if os.path.isfile(path)]
+        return existing if existing else [candidates[0]]
     found = shutil.which("microsoft-edge") or shutil.which("microsoft-edge-stable")
     return [found] if found else []
 

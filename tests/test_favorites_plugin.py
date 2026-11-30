@@ -169,7 +169,31 @@ class FavoritesPluginTests(unittest.TestCase):
             self.assertIn("--mute-audio", headed_args)
             if IS_WINDOWS:
                 self.assertIn("--edge-skip-compat-layer-relaunch", headed_args)
+            else:
+                # macOS must use the same mock keychain in login and headless modes
+                # so saved Douyin cookies remain readable in background scans.
+                self.assertIn("--use-mock-keychain", args)
+                self.assertIn("--use-mock-keychain", headed_args)
             self.assertFalse(any(arg.startswith("--autoplay-policy=") for arg in headed_args))
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX process session isolation check")
+    def test_silent_browser_start_isolates_process_group_on_posix(self):
+        from unittest.mock import MagicMock, patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "douyin_favorites" / "browser_profile"
+            browser = DouyinSilentBrowser(profile, headless=True)
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            with (
+                patch("plugins.douyin_favorites.BROWSERS", ("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",)),
+                patch("plugins.douyin_favorites.os.path.exists", return_value=True),
+                patch.object(browser, "_terminate_orphaned_profile_browsers"),
+                patch("plugins.douyin_favorites.subprocess.Popen", return_value=fake_proc) as popen_mock,
+                patch.object(browser, "_cdp_browser_ws", return_value="ws://127.0.0.1:9999/devtools/browser/test"),
+            ):
+                browser.start()
+            self.assertTrue(popen_mock.call_args.kwargs.get("start_new_session"))
 
     def test_start_tolerates_windows_launcher_relaunch_exit_zero_when_cdp_comes_up(self):
         from unittest.mock import MagicMock, patch
@@ -238,7 +262,7 @@ class FavoritesPluginTests(unittest.TestCase):
         self.assertEqual(videos[1].share_url, "https://www.douyin.com/note/7422222222222222222")
         self.assertEqual(
             build_parseable_douyin_url("7433333333333333333", media_type="slides"),
-            "https://www.douyin.com/slides/7433333333333333333",
+            "https://www.iesdouyin.com/share/slides/7433333333333333333/",
         )
 
     def test_incremental_baseline_and_deleted_baseline_watermark_protection(self):
@@ -536,24 +560,49 @@ class FavoritesPluginTests(unittest.TestCase):
                 self.assertEqual(plugin.get_state()["unfavorite_count"], 0)
                 self.assertEqual(plugin.get_state()["pending_count"], 1)
 
-                # 2. With auto_unfavorite ON: discovering v_new2 immediately triggers thorough unfavorite
-                #    right after link acquisition (before formal parsing!) AND keeps baseline = v_base.
+                # 2. Auto-unfavorite is disabled even if update_config(auto_unfavorite=True) is called:
+                #    discovering v_new2 saves it locally, queues it for manual unfavorite without auto-running,
+                #    and preserves baseline = v_base.
                 plugin.update_config(auto_unfavorite=True)
                 current_videos[:] = [v_new2, v_base, v_older]
                 res2 = plugin.check_now()
                 self.assertTrue(res2["ok"])
                 self.assertEqual(res2["new_count"], 1)
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline and v_new2.aweme_id not in unfavorited_ids:
-                    time.sleep(0.05)
                 st2 = plugin.get_state()
-                self.assertIn(v_new2.aweme_id, unfavorited_ids)
+                self.assertFalse(st2["auto_unfavorite"])
+                self.assertNotIn(v_new2.aweme_id, unfavorited_ids)
                 self.assertNotIn(v_base.aweme_id, unfavorited_ids)
                 self.assertEqual(st2["baseline_aweme_id"], v_base.aweme_id)
                 self.assertEqual(st2["baseline_title"], v_base.title)
-                self.assertEqual(st2["unfavorite_count"], 0)
-                # Share link stays locally saved for parsing later.
+                self.assertEqual([item["aweme_id"] for item in st2["unfavorite_queue"]], [v_new2.aweme_id])
                 self.assertEqual(st2["pending_count"], 2)
+
+                # Handover deletes from favorite_queue and triggers real unfavorite on Douyin.
+                plugin.delete_queue_items([v_new2.aweme_id])
+                handover_unfav = plugin.start_unfavorite([v_new2.aweme_id])
+                self.assertTrue(handover_unfav["ok"])
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and (plugin.get_state()["unfavoriting"] or plugin.get_state()["unfavorite_count"] > 0):
+                    time.sleep(0.05)
+                st2_after = plugin.get_state()
+                self.assertIn(v_new2.aweme_id, unfavorited_ids)
+                self.assertEqual(st2_after["unfavorite_count"], 0)
+                self.assertEqual([item["aweme_id"] for item in st2_after["queue"]], [v_new1.aweme_id])
+
+                # Backfill check: if v_new1 is still favorited above baseline on Douyin
+                # even though it is already in seen_aweme_ids, scanning re-queues it into
+                # unfavorite_queue without duplicating it into favorite_queue.
+                current_videos[:] = [v_new1, v_base, v_older]
+                res_backfill = plugin.check_now()
+                self.assertTrue(res_backfill["ok"])
+                self.assertEqual(res_backfill["new_count"], 0)
+                self.assertEqual([item["aweme_id"] for item in plugin.get_state()["unfavorite_queue"]], [v_new1.aweme_id])
+
+                # Explicit ignore prevents future scans from re-queuing v_new1.
+                plugin.delete_unfavorite_items([v_new1.aweme_id])
+                res_ignored = plugin.check_now()
+                self.assertTrue(res_ignored["ok"])
+                self.assertEqual(plugin.get_state()["unfavorite_count"], 0)
 
                 # 3. If user manually deletes v_base from Douyin, scan stops at surviving watermark v_older
                 #    and promotes baseline to v_older instead of dumping older favorites.
@@ -561,14 +610,11 @@ class FavoritesPluginTests(unittest.TestCase):
                 res3 = plugin.check_now()
                 self.assertTrue(res3["ok"])
                 self.assertEqual(res3["new_count"], 1)
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline and v_new3.aweme_id not in unfavorited_ids:
-                    time.sleep(0.05)
                 st3 = plugin.get_state()
                 self.assertEqual(st3["baseline_aweme_id"], v_older.aweme_id)
                 self.assertEqual(st3["baseline_title"], v_older.title)
                 self.assertNotIn(v_older.aweme_id, unfavorited_ids)
-                self.assertIn(v_new3.aweme_id, unfavorited_ids)
+                self.assertEqual([item["aweme_id"] for item in st3["unfavorite_queue"]], [v_new3.aweme_id])
             finally:
                 plugin.shutdown()
 
@@ -593,7 +639,7 @@ class FavoritesPluginTests(unittest.TestCase):
         self.assertIn('id="plugin-popover"', html)
         self.assertIn('id="plugin-enabled-toggle"', html)
         self.assertIn('<input id="plugin-auto-preparse-toggle" type="checkbox">', html)
-        self.assertIn('id="plugin-auto-unfavorite-toggle"', html)
+        self.assertNotIn('id="plugin-auto-unfavorite-toggle"', html)
         self.assertIn('id="plugin-unfavorite-now-btn"', html)
         self.assertIn('id="plugin-unfavorite-section"', html)
         # Section 5 and its manual one-click button must NOT be hidden by default.
@@ -605,11 +651,90 @@ class FavoritesPluginTests(unittest.TestCase):
         self.assertNotIn("onerror=", plugin_js)
         self.assertIn("plugin_consume_preparsed", plugin_js)
         self.assertIn("plugin_start_unfavorite", plugin_js)
+        self.assertIn("handOverAndUnfavorite", plugin_js)
+        self.assertIn("pendingItems.slice(0, maxBatch)", plugin_js)
         self.assertIn("!preparseEnabled", plugin_js)
         self.assertIn("baselinePickerOpen", plugin_js)
         self.assertNotIn("(${st.baseline_aweme_id})", plugin_js)
         self.assertIn("-webkit-line-clamp:2", css)
         self.assertIn(".plugin-popover", css)
+
+    def test_invalid_login_placeholder_nickname_is_filtered_and_expired_session_clears_state(self):
+        from plugins.douyin_favorites import FavoritesPluginStore, _clean_account_nickname
+
+        self.assertEqual(_clean_account_nickname("未登录"), "")
+        self.assertEqual(_clean_account_nickname("扫码登录"), "")
+        self.assertEqual(_clean_account_nickname("抖音用户"), "")
+        self.assertEqual(_clean_account_nickname("素材采集小号"), "素材采集小号")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = FavoritesPluginStore(tmp)
+            # Simulate a previously corrupted state.json with account_name="未登录"
+            store.update_state({"logged_in": True, "account_name": "未登录", "folders_cache": [{"collects_id": "__all__", "name": "全部收藏"}]})
+            loaded = store.load_state()
+            self.assertEqual(loaded["account_name"], "")
+
+            plugin = DouyinFavoritesPlugin(
+                plugin_dir=tmp,
+                browser_factory=lambda prof, *, headless=True: _FakeBrowser(
+                    prof, headless=headless, logged_in=False, account_name="", folders=[], videos=[]
+                ),
+            )
+            try:
+                res = plugin.refresh_folders()
+                self.assertFalse(res["ok"])
+                self.assertFalse(res["state"]["logged_in"])
+                self.assertEqual(res["state"]["account_name"], "")
+                self.assertEqual(res["state"]["folders"], [])
+            finally:
+                plugin.shutdown()
+
+    def test_verify_server_session_uses_profile_self_not_passport_account_info(self):
+        from unittest.mock import MagicMock
+
+        client = MagicMock()
+        client.call.return_value = {
+            "result": {"value": json.dumps({"state": "logged_in", "nickname": "阿龙 not alone"})}
+        }
+        state, nick = DouyinSilentBrowser.verify_server_session(client)
+        self.assertEqual(state, "logged_in")
+        self.assertEqual(nick, "阿龙 not alone")
+        expr = client.call.call_args.args[1]["expression"]
+        self.assertIn("/aweme/v1/web/user/profile/self/", expr)
+        self.assertNotIn("/passport/web/account/info/", expr)
+
+    def test_login_session_exits_when_macos_browser_has_no_open_pages_left(self):
+        from unittest.mock import MagicMock, patch
+
+        class _ClosingWindowBrowser(_FakeBrowser):
+            def __init__(self, profile_dir, *, headless=True):
+                super().__init__(profile_dir, headless=headless, logged_in=False)
+                self.connect_calls = 0
+
+            def is_running(self):
+                # On macOS, closing the last Edge window leaves the process running.
+                return True
+
+            def connect_existing_page(self):
+                self.connect_calls += 1
+                if self.connect_calls == 1:
+                    return MagicMock()
+                raise RuntimeError("未找到可用的浏览器页面标签。")
+
+            def has_douyin_auth_cookies(self, client):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = DouyinFavoritesPlugin(
+                plugin_dir=tmp,
+                browser_factory=lambda prof, *, headless=True: _ClosingWindowBrowser(prof, headless=headless),
+            )
+            try:
+                with patch("plugins.douyin_favorites.LOGIN_POLL_INTERVAL_SECONDS", 0.01):
+                    plugin._run_login_session(clear_existing=False)
+                self.assertFalse(plugin._login_in_progress)
+            finally:
+                plugin.shutdown()
 
 
 if __name__ == "__main__":

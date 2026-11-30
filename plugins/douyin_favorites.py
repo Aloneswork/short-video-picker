@@ -70,7 +70,9 @@ SEEN_IDS_LIMIT = 5000
 LOGIN_POLL_INTERVAL_SECONDS = 1.2
 LOGIN_TIMEOUT_SECONDS = 300
 HEADLESS_NAV_TIMEOUT_SECONDS = 35
-SCROLL_IDLE_ROUNDS = 3
+HEADLESS_SCAN_MAX_SECONDS = 180
+SCAN_HARD_ITEM_LIMIT = 5000
+SCROLL_IDLE_ROUNDS = 6
 
 # Anti-risk-control throttle for彻底取消收藏:
 # Wait 1s + random(0..3s) between requests and never exceed 3 items in any 3s window.
@@ -148,12 +150,26 @@ SILENT_NO_AUTOPLAY_SCRIPT = r"""
 """.strip()
 
 _AUTH_COOKIE_NAMES = frozenset({"sessionid", "sessionid_ss", "sid_tt"})
+_INVALID_ACCOUNT_NAMES = frozenset(
+    {"未登录", "登录", "立即登录", "登录/注册", "扫码登录", "验证码登录", "抖音", "我的"}
+)
 _FAVORITES_ENDPOINTS = (
     "/aweme/v1/web/user/profile/self/",
     "/aweme/v1/web/collects/list/",
     "/aweme/v1/web/collects/video/list/",
     "/aweme/v1/web/aweme/listcollection/",
+    "/passport/web/account/info/",
 )
+
+
+def _clean_account_nickname(raw: object) -> str:
+    """Filter out Douyin login-prompt placeholders like '未登录' from nicknames."""
+    text = str(raw or "").strip()
+    if not text or text in _INVALID_ACCOUNT_NAMES:
+        return ""
+    if any(token in text for token in ("未登录", "扫码登录", "验证码登录", "抖音")):
+        return ""
+    return text[:100]
 
 
 @dataclass
@@ -241,13 +257,14 @@ def build_parseable_douyin_url(
     clean_id = re.sub(r"\D+", "", str(aweme_id or ""))
     if not clean_id:
         return str(raw_share_url or "").strip()
-    kind = "video"
     raw_path = urlparse(str(raw_share_url or "")).path.lower()
     if "/slides/" in raw_path or media_type == "slides":
-        kind = "slides"
-    elif "/note/" in raw_path or media_type in {"note", "image"}:
-        kind = "note"
-    return f"https://www.douyin.com/{kind}/{clean_id}"
+        # www.douyin.com/slides/<id> serves an empty shell page; Douyin's
+        # official share links resolve to www.iesdouyin.com/share/slides/<id>/.
+        return f"https://www.iesdouyin.com/share/slides/{clean_id}/"
+    if "/note/" in raw_path or media_type in {"note", "image"}:
+        return f"https://www.douyin.com/note/{clean_id}"
+    return f"https://www.douyin.com/video/{clean_id}"
 
 
 def _first_cover_url(aweme: dict[str, Any]) -> str:
@@ -477,7 +494,8 @@ class FavoritesPluginStore:
                 pass
             state["enabled"] = bool(state.get("enabled", False))
             state["auto_preparse"] = bool(state.get("auto_preparse", False))
-            state["auto_unfavorite"] = bool(state.get("auto_unfavorite", False))
+            # Auto-unfavorite on discovery is disabled; manual unfavorite remains available.
+            state["auto_unfavorite"] = False
             try:
                 interval = int(state.get("poll_interval_minutes") or DEFAULT_POLL_INTERVAL_MINUTES)
             except (TypeError, ValueError):
@@ -487,8 +505,12 @@ class FavoritesPluginStore:
                 min(MAX_POLL_INTERVAL_MINUTES, interval),
             )
             state["logged_in"] = bool(state.get("logged_in", False))
+            state["account_name"] = _clean_account_nickname(state.get("account_name"))
             state["watermark_ids"] = [str(v) for v in (state.get("watermark_ids") or []) if str(v)][:WATERMARK_LIMIT]
             state["seen_aweme_ids"] = [str(v) for v in (state.get("seen_aweme_ids") or []) if str(v)][-SEEN_IDS_LIMIT:]
+            state["ignored_unfavorite_ids"] = [
+                str(v) for v in (state.get("ignored_unfavorite_ids") or []) if str(v)
+            ][-SEEN_IDS_LIMIT:]
             state["folders_cache"] = list(state.get("folders_cache") or [])
             return state
 
@@ -498,6 +520,9 @@ class FavoritesPluginStore:
             state.update(updates)
             state["watermark_ids"] = [str(v) for v in (state.get("watermark_ids") or []) if str(v)][:WATERMARK_LIMIT]
             state["seen_aweme_ids"] = [str(v) for v in (state.get("seen_aweme_ids") or []) if str(v)][-SEEN_IDS_LIMIT:]
+            state["ignored_unfavorite_ids"] = [
+                str(v) for v in (state.get("ignored_unfavorite_ids") or []) if str(v)
+            ][-SEEN_IDS_LIMIT:]
             self.ensure_dirs()
             tmp = self.state_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1017,6 +1042,10 @@ class DouyinSilentBrowser:
             f"--user-agent={_browser_user_agent(browser)}",
             "--window-size=1280,900",
         ]
+        if not IS_WINDOWS:
+            # Keep cookie encryption consistent between interactive login and
+            # background headless scans on macOS and avoid Keychain popups.
+            arguments.append("--use-mock-keychain")
         if self.headless:
             arguments.extend(
                 [
@@ -1026,7 +1055,7 @@ class DouyinSilentBrowser:
                 ]
             )
             if not IS_WINDOWS:
-                arguments.extend(["--no-startup-window", "--use-mock-keychain"])
+                arguments.append("--no-startup-window")
             arguments.append(initial_url)
         else:
             if IS_WINDOWS:
@@ -1050,29 +1079,76 @@ class DouyinSilentBrowser:
 
     def _terminate_orphaned_profile_browsers(self) -> None:
         """Stop stale Edge processes still holding THIS plugin's isolated profile."""
-        if not IS_WINDOWS:
-            return
-        profile_token = str(self.profile_dir.resolve()).lower()
+        resolved_profile = str(self.profile_dir.resolve())
+        profile_token = resolved_profile.lower()
         if not profile_token or "douyin_favorites" not in profile_token:
             return
-        script = (
-            "$target = $env:SVP_PROFILE_DIR.ToLowerInvariant(); "
-            "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | "
-            "Where-Object { $_.CommandLine -and $_.CommandLine.ToLowerInvariant().Contains($target) } | "
-            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-        )
-        env = dict(os.environ)
-        env["SVP_PROFILE_DIR"] = profile_token
+        if IS_WINDOWS:
+            script = (
+                "$target = $env:SVP_PROFILE_DIR.ToLowerInvariant(); "
+                "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | "
+                "Where-Object { $_.CommandLine -and $_.CommandLine.ToLowerInvariant().Contains($target) } | "
+                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+            )
+            env = dict(os.environ)
+            env["SVP_PROFILE_DIR"] = profile_token
+            try:
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", script],
+                    capture_output=True,
+                    timeout=8,
+                    env=env,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return
+        import signal
+
         try:
-            subprocess.run(
-                ["powershell", "-NoProfile", "-Command", script],
+            completed = subprocess.run(
+                ["ps", "-eo", "pid=,command="],
                 capture_output=True,
-                timeout=8,
-                env=env,
-                creationflags=CREATE_NO_WINDOW,
+                text=True,
+                timeout=5,
             )
         except (OSError, subprocess.SubprocessError):
-            pass
+            return
+        if completed.returncode != 0:
+            return
+        current_pid = os.getpid()
+        matched_pids: list[int] = []
+        for raw_line in completed.stdout.splitlines():
+            parts = raw_line.strip().split(None, 1)
+            if len(parts) != 2:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            if pid == current_pid:
+                continue
+            cmdline = parts[1]
+            lowered = cmdline.lower()
+            if (
+                ("microsoft edge" in lowered or "msedge" in lowered)
+                and "--user-data-dir=" in cmdline
+                and profile_token in lowered
+            ):
+                matched_pids.append(pid)
+        for pid in matched_pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        if matched_pids:
+            time.sleep(0.3)
+            for pid in matched_pids:
+                try:
+                    os.kill(pid, 0)
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
 
     def start(self, initial_url: str = "about:blank") -> None:
         browser = next((path for path in BROWSERS if os.path.exists(path)), "")
@@ -1087,8 +1163,13 @@ class DouyinSilentBrowser:
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
         }
-        if self.headless:
-            popen_kwargs["creationflags"] = CREATE_NO_WINDOW
+        if IS_WINDOWS:
+            if self.headless:
+                popen_kwargs["creationflags"] = CREATE_NO_WINDOW
+        else:
+            # Isolate Edge in its own session/process group so terminating it
+            # never signals the parent desktop application.
+            popen_kwargs["start_new_session"] = True
         self.process = subprocess.Popen(
             self.launch_arguments(browser, initial_url=initial_url),
             **popen_kwargs,
@@ -1247,13 +1328,72 @@ class DouyinSilentBrowser:
         return False
 
     @staticmethod
-    def _eval_json(client: _CDP, expression: str, timeout: float = 8) -> Any:
+    def _eval_json(client: _CDP, expression: str, timeout: float = 8, *, await_promise: bool = False) -> Any:
+        params: dict[str, Any] = {"expression": expression, "returnByValue": True}
+        if await_promise:
+            params["awaitPromise"] = True
         result = client.call(
             "Runtime.evaluate",
-            {"expression": expression, "returnByValue": True},
+            params,
             timeout=timeout,
         )
         return result.get("result", {}).get("value")
+
+    @classmethod
+    def verify_server_session(cls, client: _CDP, timeout: float = 10) -> tuple[str, str]:
+        """Verify live Douyin login status against Douyin's profile endpoint.
+
+        Cookie presence alone cannot distinguish an active login from an
+        expired or server-revoked session (where ``sessionid``/``sid_tt``
+        remain in the browser DB while Douyin returns ``status_code=8``).
+        Note: ``/passport/web/account/info/`` returns ``error_code=1011``
+        ("用户不存在") on ``www.douyin.com`` even for logged-in web users, so
+        ``/aweme/v1/web/user/profile/self/`` is the authoritative check.
+
+        Returns ``(state, nickname)`` where ``state`` is one of:
+        ``"logged_in"``, ``"logged_out"``, ``"not_ready"``, or ``"unknown"``.
+        """
+        expression = """
+        (async () => {
+          try {
+            const host = (location && location.hostname) || '';
+            if (!host.endsWith('douyin.com')) {
+              return JSON.stringify({ state: 'not_ready', nickname: '' });
+            }
+            const resp = await fetch('/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383', {
+              credentials: 'include',
+            });
+            if (!resp.ok) {
+              return JSON.stringify({ state: 'unknown', nickname: '' });
+            }
+            const profile = await resp.json();
+            if (profile && typeof profile === 'object') {
+              const user = (profile.user && typeof profile.user === 'object') ? profile.user : null;
+              if (Number(profile.status_code) === 0 && user && (user.uid || user.sec_uid || user.nickname)) {
+                return JSON.stringify({
+                  state: 'logged_in',
+                  nickname: String(user.nickname || '').trim(),
+                });
+              }
+              if (Number(profile.status_code) === 8 || user === null) {
+                return JSON.stringify({ state: 'logged_out', nickname: '' });
+              }
+            }
+            return JSON.stringify({ state: 'unknown', nickname: '' });
+          } catch (err) {
+            return JSON.stringify({ state: 'unknown', nickname: '' });
+          }
+        })()
+        """
+        try:
+            raw = cls._eval_json(client, expression, timeout=timeout, await_promise=True)
+            parsed = json.loads(raw) if isinstance(raw, str) and raw else {}
+        except Exception:
+            return "unknown", ""
+        state = str(parsed.get("state") or "unknown")
+        if state not in {"logged_in", "logged_out", "not_ready", "unknown"}:
+            state = "unknown"
+        return state, _clean_account_nickname(parsed.get("nickname"))
 
     def _collect_network_responses(
         self,
@@ -1291,12 +1431,17 @@ class DouyinSilentBrowser:
     @staticmethod
     def _extract_profile_nickname(captured: list[tuple[str, dict[str, Any]]]) -> str:
         for url, payload in captured:
-            if "/aweme/v1/web/user/profile/self/" not in url:
-                continue
-            user = payload.get("user") if isinstance(payload.get("user"), dict) else {}
-            nickname = str(user.get("nickname") or "").strip()
-            if nickname:
-                return nickname[:100]
+            if "/aweme/v1/web/user/profile/self/" in url:
+                user = payload.get("user") if isinstance(payload.get("user"), dict) else {}
+                nickname = _clean_account_nickname(user.get("nickname"))
+                if nickname:
+                    return nickname
+            elif "/passport/web/account/info/" in url:
+                data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+                if payload.get("message") == "success":
+                    nickname = _clean_account_nickname(data.get("screen_name") or data.get("name"))
+                    if nickname:
+                        return nickname
         return ""
 
     @staticmethod
@@ -1368,7 +1513,12 @@ class DouyinSilentBrowser:
     def _scroll_page_js() -> str:
         return """
         (() => {
-          window.scrollBy(0, 900);
+          const docHeight = Math.max(
+            document.documentElement ? document.documentElement.scrollHeight : 0,
+            document.body ? document.body.scrollHeight : 0
+          );
+          window.scrollTo(0, docHeight);
+          window.scrollBy(0, 1200);
           const scrollers = Array.from(document.querySelectorAll('div, section, main')).filter((el) => {
             const style = window.getComputedStyle(el);
             return (style.overflowY === 'auto' || style.overflowY === 'scroll')
@@ -1376,8 +1526,8 @@ class DouyinSilentBrowser:
               && el.clientHeight > 220;
           });
           scrollers.sort((a, b) => b.scrollHeight - a.scrollHeight);
-          for (const box of scrollers.slice(0, 3)) {
-            box.scrollTop += 900;
+          for (const box of scrollers.slice(0, 4)) {
+            box.scrollTop = box.scrollHeight;
           }
           return true;
         })()
@@ -1416,9 +1566,13 @@ class DouyinSilentBrowser:
             except TimeoutError:
                 pass
 
-            deadline = time.monotonic() + HEADLESS_NAV_TIMEOUT_SECONDS
+            start_ts = time.monotonic()
+            deadline = start_ts + HEADLESS_NAV_TIMEOUT_SECONDS
             clicked_tab = False
             collects_list_received = False
+            session_checked = False
+            server_state = "unknown"
+            server_nickname = ""
             folders_by_id: dict[str, FavoriteFolder] = {}
             all_count = 0
             has_more_folders = False
@@ -1434,15 +1588,38 @@ class DouyinSilentBrowser:
                 )
                 for url, payload in new_items:
                     if "/aweme/v1/web/collects/list/" in url:
+                        if int(payload.get("status_code") or 0) == 8:
+                            server_state = "logged_out"
+                            break
                         collects_list_received = True
                         for folder in parse_collects_list_payload(payload):
                             folders_by_id[folder.collects_id] = folder
                         has_more_folders = bool(payload.get("has_more") or payload.get("hasMore"))
                     elif "/aweme/v1/web/aweme/listcollection/" in url:
+                        if int(payload.get("status_code") or 0) == 8:
+                            server_state = "logged_out"
+                            break
                         awemes, _ = parse_aweme_list_payload(payload)
                         all_count = max(all_count, len(awemes))
+                    elif "/aweme/v1/web/user/profile/self/" in url:
+                        if int(payload.get("status_code") or 0) == 8:
+                            server_state = "logged_out"
+                            break
+                if server_state == "logged_out":
+                    break
 
-                if not clicked_tab and time.monotonic() > (deadline - HEADLESS_NAV_TIMEOUT_SECONDS + 2.5):
+                elapsed = time.monotonic() - start_ts
+                if not session_checked and elapsed >= 2.2:
+                    state_now, nick_now = self.verify_server_session(client)
+                    if state_now != "not_ready":
+                        session_checked = True
+                        server_state = state_now
+                        if nick_now:
+                            server_nickname = nick_now
+                        if state_now == "logged_out":
+                            break
+
+                if not clicked_tab and elapsed >= 2.5:
                     clicked = bool(self._eval_json(client, self._click_subtab_js("收藏夹")))
                     if clicked:
                         clicked_tab = True
@@ -1452,15 +1629,72 @@ class DouyinSilentBrowser:
                     self._eval_json(client, self._scroll_page_js())
                     has_more_folders = False
 
-            logged_in = self.has_douyin_auth_cookies(client)
-            nickname = self._extract_profile_nickname(captured)
+            if server_state in {"unknown", "not_ready"}:
+                server_state, nick_final = self.verify_server_session(client)
+                if nick_final:
+                    server_nickname = nick_final
+
+            if server_state == "logged_out":
+                return {
+                    "logged_in": False,
+                    "account_name": "",
+                    "folders": [],
+                }
+
+            if server_state == "logged_in":
+                logged_in = True
+            else:
+                dom_state_raw = self._eval_json(
+                    client,
+                    """(() => {
+                      const text = (document.body?.innerText || '');
+                      const hasLoginModal = text.includes('扫码登录') && text.includes('验证码登录');
+                      const h1 = (document.querySelector('h1')?.innerText || '').trim().slice(0, 80);
+                      return JSON.stringify({ hasLoginModal, h1 });
+                    })()""",
+                )
+                dom_state = json.loads(dom_state_raw) if isinstance(dom_state_raw, str) and dom_state_raw else {}
+                logged_in = self.has_douyin_auth_cookies(client) and not bool(dom_state.get("hasLoginModal")) and str(dom_state.get("h1") or "").strip() != "未登录"
+
+            if not logged_in:
+                return {
+                    "logged_in": False,
+                    "account_name": "",
+                    "folders": [],
+                }
+
+            # Fallback: if tab-click did not trigger /collects/list/, fetch it directly inside the logged-in page.
+            if not collects_list_received:
+                try:
+                    raw_collects = self._eval_json(
+                        client,
+                        """(async () => {
+                          try {
+                            const r = await fetch('/aweme/v1/web/collects/list/?device_platform=webapp&aid=6383&cursor=0&count=50', { credentials: 'include' });
+                            if (!r.ok) return '';
+                            return await r.text();
+                          } catch { return ''; }
+                        })()""",
+                        timeout=8,
+                        await_promise=True,
+                    )
+                    if isinstance(raw_collects, str) and raw_collects:
+                        parsed_collects = json.loads(raw_collects)
+                        if isinstance(parsed_collects, dict):
+                            if int(parsed_collects.get("status_code") or 0) == 8:
+                                return {"logged_in": False, "account_name": "", "folders": []}
+                            for folder in parse_collects_list_payload(parsed_collects):
+                                folders_by_id[folder.collects_id] = folder
+                except Exception:
+                    pass
+
+            nickname = self._extract_profile_nickname(captured) or server_nickname
             if not nickname:
                 dom_name = self._eval_json(
                     client,
                     "(() => (document.querySelector('h1')?.innerText || '').trim().slice(0, 80))()",
                 )
-                if isinstance(dom_name, str) and dom_name and "抖音" not in dom_name:
-                    nickname = dom_name
+                nickname = _clean_account_nickname(dom_name)
 
             folders = [
                 FavoriteFolder(
@@ -1472,7 +1706,7 @@ class DouyinSilentBrowser:
                 *folders_by_id.values(),
             ]
             return {
-                "logged_in": logged_in,
+                "logged_in": True,
                 "account_name": nickname,
                 "folders": [asdict(folder) for folder in folders],
             }
@@ -1488,11 +1722,21 @@ class DouyinSilentBrowser:
         collects_id: str,
         folder_name: str = "",
         stop_at_ids: set[str] | None = None,
-        max_items: int = 80,
+        max_items: int | None = None,
         stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Headless silent load of videos in a specific favorites folder."""
+        """Headless silent load of videos in a specific favorites folder.
+
+        Reads sequentially from the newest item downward until either a
+        baseline/watermark ID in ``stop_at_ids`` is reached, Douyin reports
+        ``has_more == False``, or ``max_items`` (when set) is satisfied.
+        """
         stop_ids = set(stop_at_ids or set())
+        effective_max = (
+            min(SCAN_HARD_ITEM_LIMIT, int(max_items))
+            if max_items is not None and int(max_items) > 0
+            else SCAN_HARD_ITEM_LIMIT
+        )
         is_all = not collects_id or collects_id == ALL_FAVORITES_FOLDER_ID
         client = self.open_silent_page()
         pending_requests: dict[str, str] = {}
@@ -1503,7 +1747,9 @@ class DouyinSilentBrowser:
             except TimeoutError:
                 pass
 
-            deadline = time.monotonic() + HEADLESS_NAV_TIMEOUT_SECONDS
+            start_ts = time.monotonic()
+            hard_deadline = start_ts + HEADLESS_SCAN_MAX_SECONDS
+            deadline = min(hard_deadline, start_ts + HEADLESS_NAV_TIMEOUT_SECONDS)
             videos: list[FavoriteVideo] = []
             seen_ids: set[str] = set()
             has_more = True
@@ -1511,9 +1757,15 @@ class DouyinSilentBrowser:
             folder_opened = is_all
             clicked_collections_tab = False
             idle_scrolls = 0
+            session_checked = False
+            server_state = "unknown"
+            server_nickname = ""
 
             def ingest_payload(url: str, payload: dict[str, Any]) -> int:
-                nonlocal has_more, target_hit
+                nonlocal has_more, target_hit, server_state
+                if int(payload.get("status_code") or 0) == 8:
+                    server_state = "logged_out"
+                    return 0
                 if is_all:
                     if "/aweme/v1/web/aweme/listcollection/" not in url:
                         return 0
@@ -1536,7 +1788,6 @@ class DouyinSilentBrowser:
                         target_hit = True
                 return added
 
-            start_ts = time.monotonic()
             while time.monotonic() < deadline:
                 if stop_event and stop_event.is_set():
                     raise InterruptedError("插件已停止。")
@@ -1549,8 +1800,23 @@ class DouyinSilentBrowser:
                 added_round = 0
                 for url, payload in new_items:
                     added_round += ingest_payload(url, payload)
+                if server_state == "logged_out":
+                    break
+                if added_round > 0:
+                    # Extend idle deadline while pages are actively flowing in.
+                    deadline = min(hard_deadline, time.monotonic() + HEADLESS_NAV_TIMEOUT_SECONDS)
 
                 elapsed = time.monotonic() - start_ts
+                if not session_checked and not videos and elapsed >= 2.2:
+                    state_now, nick_now = self.verify_server_session(client)
+                    if state_now != "not_ready":
+                        session_checked = True
+                        server_state = state_now
+                        if nick_now:
+                            server_nickname = nick_now
+                        if state_now == "logged_out":
+                            break
+
                 if not is_all and not folder_opened and elapsed >= 2.2:
                     if not clicked_collections_tab:
                         if self._eval_json(client, self._click_subtab_js("收藏夹")):
@@ -1563,7 +1829,7 @@ class DouyinSilentBrowser:
                     self._eval_json(client, self._scroll_page_js())
                     continue
 
-                if target_hit or len(videos) >= max_items:
+                if target_hit or len(videos) >= effective_max:
                     break
                 if videos and not has_more:
                     break
@@ -1575,6 +1841,14 @@ class DouyinSilentBrowser:
                     if idle_scrolls >= SCROLL_IDLE_ROUNDS and videos:
                         break
                     self._eval_json(client, self._scroll_page_js())
+
+            if server_state == "logged_out":
+                return {
+                    "logged_in": False,
+                    "account_name": "",
+                    "folder_opened": False,
+                    "videos": [],
+                }
 
             # DOM fallback if network capture returned nothing (e.g. SSR page)
             if not videos and folder_opened:
@@ -1603,14 +1877,25 @@ class DouyinSilentBrowser:
                                 media_type=str(entry.get("media_type") or "video"),
                             )
                         )
-                        if item_id in stop_ids or len(videos) >= max_items:
+                        if item_id in stop_ids or len(videos) >= effective_max:
                             break
 
-            logged_in = self.has_douyin_auth_cookies(client)
-            nickname = self._extract_profile_nickname(captured)
+            if not videos and server_state in {"unknown", "not_ready"}:
+                server_state, nick_final = self.verify_server_session(client)
+                if nick_final:
+                    server_nickname = nick_final
+
+            if server_state == "logged_out":
+                logged_in = False
+                videos = []
+            elif videos or server_state == "logged_in":
+                logged_in = True
+            else:
+                logged_in = self.has_douyin_auth_cookies(client)
+            nickname = self._extract_profile_nickname(captured) or server_nickname
             return {
                 "logged_in": logged_in,
-                "account_name": nickname,
+                "account_name": nickname if logged_in else "",
                 "folder_opened": folder_opened,
                 "videos": videos,
             }
@@ -1913,6 +2198,7 @@ class DouyinFavoritesPlugin:
         self._login_in_progress = False
         self._preparsing = False
         self._unfavoriting = False
+        self._pending_unfavorite_ids: set[str] = set()
         self._unfavorite_progress = ""
         self._next_check_at = ""
         self._status_message = ""
@@ -2137,6 +2423,7 @@ class DouyinFavoritesPlugin:
 
     def start_login(self) -> dict[str, Any]:
         """Open an isolated, muted Edge app window solely to sign in to Douyin."""
+        relogin = bool(self.store.load_state().get("logged_in"))
         with self._lock:
             if self._login_in_progress:
                 return {"ok": True, "message": "登录窗口已打开，请在弹出窗口中完成抖音登录。"}
@@ -2145,13 +2432,14 @@ class DouyinFavoritesPlugin:
         self.store.update_state({"last_error": ""})
         self._login_thread = threading.Thread(
             target=self._run_login_session,
+            kwargs={"clear_existing": relogin},
             daemon=True,
             name="douyin-favorites-login",
         )
         self._login_thread.start()
         return {"ok": True, "message": "已打开独立登录窗口，请登录抖音账号。"}
 
-    def _run_login_session(self) -> None:
+    def _run_login_session(self, *, clear_existing: bool = False) -> None:
         browser = self._browser_factory(self.store.profile_dir, headless=False)
         with self._browser_lock:
             with self._lock:
@@ -2162,14 +2450,25 @@ class DouyinFavoritesPlugin:
                 logged_in = False
                 nickname = ""
                 silent_guard_injected = False
+                stale_cookies_cleared = False
+                seen_page = False
+                missing_page_rounds = 0
                 while time.monotonic() < deadline and not self._shutdown_event.is_set():
                     if not browser.is_running():
                         break
                     try:
                         client = browser.connect_existing_page()
                     except Exception:
+                        if seen_page:
+                            missing_page_rounds += 1
+                            # On macOS, closing the last Edge window leaves the
+                            # browser process alive with zero page targets.
+                            if missing_page_rounds >= 3:
+                                break
                         time.sleep(LOGIN_POLL_INTERVAL_SECONDS)
                         continue
+                    seen_page = True
+                    missing_page_rounds = 0
                     try:
                         if not silent_guard_injected:
                             try:
@@ -2187,25 +2486,48 @@ class DouyinFavoritesPlugin:
                                 silent_guard_injected = True
                             except Exception:
                                 pass
+                        if clear_existing and not stale_cookies_cleared:
+                            try:
+                                client.call("Network.enable", timeout=5)
+                                client.call("Network.clearBrowserCookies", timeout=5)
+                                client.call("Page.navigate", {"url": DOUYIN_FAVORITES_URL}, timeout=15)
+                            except Exception:
+                                pass
+                            stale_cookies_cleared = True
+                            time.sleep(1.5)
+                            continue
                         if browser.has_douyin_auth_cookies(client):
-                            dom_info = browser._eval_json(
-                                client,
-                                """(() => {
-                                  const text = (document.body?.innerText || '');
-                                  const hasLoginModal = text.includes('扫码登录') && text.includes('验证码登录');
-                                  const h1 = (document.querySelector('h1')?.innerText || '').trim().slice(0, 80);
-                                  return JSON.stringify({ hasLoginModal, h1 });
-                                })()""",
-                            )
-                            parsed = json.loads(dom_info) if isinstance(dom_info, str) else {}
-                            if not parsed.get("hasLoginModal"):
-                                logged_in = True
-                                candidate = str(parsed.get("h1") or "").strip()
-                                if candidate and "抖音" not in candidate:
-                                    nickname = candidate
-                                # Allow cookies to flush cleanly to the isolated profile before closing.
-                                time.sleep(1.2)
-                                break
+                            server_state, server_nick = browser.verify_server_session(client)
+                            if server_state == "logged_out" and not stale_cookies_cleared:
+                                # Existing cookies in the profile were already rejected by Douyin;
+                                # wipe them once so the login window displays a clean QR/SMS prompt.
+                                try:
+                                    client.call("Network.enable", timeout=5)
+                                    client.call("Network.clearBrowserCookies", timeout=5)
+                                    client.call("Page.navigate", {"url": DOUYIN_FAVORITES_URL}, timeout=15)
+                                except Exception:
+                                    pass
+                                stale_cookies_cleared = True
+                                time.sleep(1.5)
+                                continue
+                            if server_state == "logged_in":
+                                dom_info = browser._eval_json(
+                                    client,
+                                    """(() => {
+                                      const text = (document.body?.innerText || '');
+                                      const hasLoginModal = text.includes('扫码登录') && text.includes('验证码登录');
+                                      const h1 = (document.querySelector('h1')?.innerText || '').trim().slice(0, 80);
+                                      return JSON.stringify({ hasLoginModal, h1 });
+                                    })()""",
+                                )
+                                parsed = json.loads(dom_info) if isinstance(dom_info, str) else {}
+                                h1_raw = str(parsed.get("h1") or "").strip()
+                                if not parsed.get("hasLoginModal") and h1_raw != "未登录":
+                                    logged_in = True
+                                    nickname = server_nick or _clean_account_nickname(h1_raw)
+                                    # Allow session/ticket cookies & storage to flush cleanly before closing.
+                                    time.sleep(2.0)
+                                    break
                     except Exception:
                         pass
                     finally:
@@ -2215,26 +2537,38 @@ class DouyinFavoritesPlugin:
                             pass
                     time.sleep(LOGIN_POLL_INTERVAL_SECONDS)
                 browser.close()
-                time.sleep(0.4)
+                time.sleep(0.5)
                 if logged_in:
                     self.store.update_state(
                         {
                             "logged_in": True,
-                            "account_name": nickname or self.store.load_state().get("account_name", ""),
+                            "account_name": _clean_account_nickname(nickname),
                             "last_error": "",
                         }
                     )
                     with self._lock:
                         self._status_message = "抖音登录成功，已关闭登录窗口并正在后台读取收藏夹…"
+                    verified = False
                     if not self._shutdown_event.is_set():
-                        self._verify_login_silently()
+                        verified = self._verify_login_silently()
                     with self._lock:
-                        self._status_message = "抖音登录成功，已切换为后台隐式模式。"
-                    self._wake_event.set()
+                        self._status_message = (
+                            "抖音登录成功，已切换为后台隐式模式。"
+                            if verified
+                            else ""
+                        )
+                    if verified:
+                        self._wake_event.set()
                 else:
                     # User may have closed the window after logging in; verify silently once.
                     if not self._shutdown_event.is_set():
-                        self._verify_login_silently()
+                        verified = self._verify_login_silently()
+                        with self._lock:
+                            self._status_message = (
+                                "抖音登录成功，已切换为后台隐式模式。"
+                                if verified
+                                else ""
+                            )
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("favorites_login_failed detail=%s", str(exc)[:200])
                 self.store.update_state({"last_error": f"登录窗口启动失败：{exc}"})
@@ -2253,12 +2587,21 @@ class DouyinFavoritesPlugin:
                 self.store.update_state(
                     {
                         "logged_in": True,
-                        "account_name": str(result.get("account_name") or ""),
+                        "account_name": _clean_account_nickname(result.get("account_name")),
                         "folders_cache": list(result.get("folders") or []),
                         "last_error": "",
                     }
                 )
                 return True
+            self.store.update_state(
+                {
+                    "logged_in": False,
+                    "account_name": "",
+                    "folders_cache": [],
+                    "last_error": "抖音登录态已过期或尚未完成登录，请点击「登录抖音」。",
+                }
+            )
+            return False
         except Exception:
             pass
         finally:
@@ -2306,14 +2649,13 @@ class DouyinFavoritesPlugin:
                 result = browser.fetch_folders_and_profile(stop_event=self._shutdown_event)
                 logged_in = bool(result.get("logged_in"))
                 folders = list(result.get("folders") or [])
-                nickname = str(result.get("account_name") or "")
+                nickname = _clean_account_nickname(result.get("account_name"))
                 updates: dict[str, Any] = {
                     "logged_in": logged_in,
+                    "account_name": nickname if logged_in else "",
                     "folders_cache": folders if logged_in else [],
                     "last_error": "" if logged_in else "抖音登录态已过期或尚未登录，请重新登录。",
                 }
-                if nickname:
-                    updates["account_name"] = nickname
                 self.store.update_state(updates)
                 if not logged_in:
                     return {"ok": False, "message": "抖音登录态已过期或尚未登录，请重新登录。", "state": self.get_state()}
@@ -2363,8 +2705,8 @@ class DouyinFavoritesPlugin:
         self.store.update_state(updates)
         return {"ok": True, "message": f"已选定收藏夹：{resolved_name}", "state": self.get_state()}
 
-    def load_folder_videos(self, collects_id: str = "", limit: int = 40) -> dict[str, Any]:
-        """Silently load recent videos in the chosen folder so the user can pick a baseline."""
+    def load_folder_videos(self, collects_id: str = "", limit: int = 200) -> dict[str, Any]:
+        """Silently load videos in the chosen folder so the user can pick a baseline."""
         if self._login_in_progress:
             return {"ok": False, "message": "请先完成当前抖音登录。"}
         state = self.store.load_state()
@@ -2386,20 +2728,36 @@ class DouyinFavoritesPlugin:
                 result = browser.fetch_folder_videos(
                     collects_id=target_id,
                     folder_name=folder_name,
-                    max_items=max(10, min(100, int(limit))),
+                    max_items=max(20, min(500, int(limit))) if int(limit or 0) > 0 else None,
                     stop_event=self._shutdown_event,
                 )
                 logged_in = bool(result.get("logged_in"))
                 if not logged_in:
                     self.store.update_state(
-                        {"logged_in": False, "last_error": "抖音登录态已过期，请重新登录。"}
+                        {
+                            "logged_in": False,
+                            "account_name": "",
+                            "folders_cache": [],
+                            "last_error": "抖音登录态已过期或尚未登录，请重新登录。",
+                        }
                     )
-                    return {"ok": False, "message": "抖音登录态已过期，请重新登录。", "videos": []}
+                    return {
+                        "ok": False,
+                        "message": "抖音登录态已过期或尚未登录，请重新登录。",
+                        "videos": [],
+                        "state": self.get_state(),
+                    }
                 videos = list(result.get("videos") or [])
+                message = (
+                    f"已加载 {len(videos)} 条收藏视频，请点击其中一条作为增量基点。"
+                    if videos
+                    else "该收藏夹暂无可读取的视频，请确认收藏夹内有内容或稍后重试。"
+                )
                 return {
                     "ok": True,
                     "videos": [asdict(video) for video in videos],
-                    "message": f"已加载 {len(videos)} 条收藏视频，请点击其中一条作为增量基点。",
+                    "message": message,
+                    "state": self.get_state(),
                 }
             except Exception as exc:  # noqa: BLE001
                 message = f"读取收藏夹视频失败：{exc}"
@@ -2497,7 +2855,7 @@ class DouyinFavoritesPlugin:
                         collects_id=folder_id,
                         folder_name=folder_name,
                         stop_at_ids=stop_ids,
-                        max_items=200,
+                        max_items=None,
                         stop_event=effective_stop,
                     )
                 finally:
@@ -2509,8 +2867,10 @@ class DouyinFavoritesPlugin:
                 self.store.update_state(
                     {
                         "logged_in": False,
+                        "account_name": "",
+                        "folders_cache": [],
                         "last_check_at": _now_iso(),
-                        "last_error": "抖音登录态已过期，请点击「重新登录」。",
+                        "last_error": "抖音登录态已过期，请点击「登录抖音」。",
                     }
                 )
                 return {"new_count": 0, "message": "抖音登录态已过期，请重新登录。"}
@@ -2588,16 +2948,43 @@ class DouyinFavoritesPlugin:
                 updates["account_name"] = str(scan["account_name"])
             self.store.update_state(updates)
 
+            # Also detect any videos still sitting ABOVE the baseline on Douyin
+            # (e.g. already parsed earlier, or skipped in an earlier run) that
+            # have not been explicitly ignored, and backfill them into
+            # unfavorite_queue so nothing stays stuck favorited on Douyin.
+            ignored_unfav = set(state.get("ignored_unfavorite_ids") or [])
+            stop_boundary = set(stop_ids)
+            if effective_baseline_id:
+                stop_boundary.add(effective_baseline_id)
+            above_baseline_candidates: list[dict[str, Any]] = []
+            for video in scanned_videos:
+                if video.aweme_id in stop_boundary:
+                    break
+                if video.aweme_id in ignored_unfav:
+                    continue
+                above_baseline_candidates.append(
+                    {
+                        "aweme_id": video.aweme_id,
+                        "share_url": video.share_url,
+                        "title": video.title[:300],
+                        "author": video.author[:120],
+                        "media_type": video.media_type,
+                        "aweme_type": int(video.aweme_type or 0),
+                    }
+                )
+            requeued_unfav: list[str] = []
+            if above_baseline_candidates:
+                requeued_unfav = self.store.add_unfavorite_candidates(
+                    above_baseline_candidates,
+                    baseline_aweme_id=effective_baseline_id,
+                )
+
             if added:
                 LOGGER.info("favorites_discovered count=%s folder=%s", len(added), folder_id)
-                added_unfav = self.store.add_unfavorite_candidates(
+                self.store.add_unfavorite_candidates(
                     added,
                     baseline_aweme_id=effective_baseline_id,
                 )
-                auto_unfav_started = False
-                if added_unfav and state.get("auto_unfavorite") and state.get("logged_in"):
-                    unfav_res = self.start_unfavorite(added_unfav)
-                    auto_unfav_started = bool(unfav_res.get("ok"))
                 if self._on_new_items is not None:
                     try:
                         self._on_new_items(len(added))
@@ -2605,14 +2992,14 @@ class DouyinFavoritesPlugin:
                         pass
                 if state.get("auto_preparse"):
                     self.start_preparse([item["aweme_id"] for item in added])
-                if auto_unfav_started:
-                    return {
-                        "new_count": len(added),
-                        "message": f"发现 {len(added)} 条新增收藏，已保存链接并开始按风控节奏自动彻底取消收藏。",
-                    }
                 return {
                     "new_count": len(added),
-                    "message": f"发现 {len(added)} 条新增收藏视频，已保存链接并加入待取消收藏列表。",
+                    "message": f"发现 {len(added)} 条新增收藏视频，已保存链接待移交解析。",
+                }
+            if requeued_unfav:
+                return {
+                    "new_count": 0,
+                    "message": f"暂无新增待解析视频；检测到基点上方仍有 {len(requeued_unfav)} 条未取消收藏的视频，已补入「5. 待取消」，可一键取消收藏。",
                 }
             return {"new_count": 0, "message": "暂无新增收藏视频。"}
         finally:
@@ -2779,7 +3166,13 @@ class DouyinFavoritesPlugin:
             return {"ok": False, "message": "没有待取消收藏的视频。"}
         with self._lock:
             if self._unfavoriting:
-                return {"ok": True, "message": "后台取消收藏已在运行中。"}
+                self._pending_unfavorite_ids.update(item["aweme_id"] for item in targets)
+                return {
+                    "ok": True,
+                    "count": len(targets),
+                    "message": f"后台取消收藏正在运行中，已追加 {len(targets)} 条到队列。",
+                    "state": self.get_state(),
+                }
             self._unfavoriting = True
             self._unfavorite_stop_event.clear()
             self._unfavorite_progress = f"0/{len(targets)}"
@@ -2799,76 +3192,111 @@ class DouyinFavoritesPlugin:
         }
 
     def stop_unfavorite(self) -> dict[str, Any]:
+        with self._lock:
+            self._pending_unfavorite_ids.clear()
         self._unfavorite_stop_event.set()
         return {"ok": True, "message": "已请求停止取消收藏任务。", "state": self.get_state()}
 
     def delete_unfavorite_items(self, aweme_ids: list[str] | None = None) -> dict[str, Any]:
+        existing = self.store.list_unfavorite_queue()
+        if aweme_ids is None:
+            ignored_now = [item["aweme_id"] for item in existing]
+        else:
+            wanted = {str(v).strip() for v in aweme_ids if str(v).strip()}
+            ignored_now = [item["aweme_id"] for item in existing if item["aweme_id"] in wanted]
         deleted = self.store.delete_unfavorite_items(aweme_ids)
+        if ignored_now:
+            state = self.store.load_state()
+            merged = list(dict.fromkeys([*(state.get("ignored_unfavorite_ids") or []), *ignored_now]))
+            self.store.update_state({"ignored_unfavorite_ids": merged})
         message = "已忽略全部待取消收藏项。" if aweme_ids is None else f"已忽略 {deleted} 条。"
         return {"ok": True, "deleted": deleted, "message": message, "state": self.get_state()}
 
     def _run_unfavorite_worker(self, targets: list[dict[str, Any]]) -> None:
-        total = len(targets)
-        processed = 0
+        batch = list(targets)
         try:
-            with self._browser_lock:
-                if self._shutdown_event.is_set() or self._unfavorite_stop_event.is_set():
-                    return
-                browser = self._browser_factory(self.store.profile_dir, headless=True)
-                with self._lock:
-                    self._active_browser = browser
-                try:
-                    browser.start()
-                    limiter = self._rate_limiter_factory()
-
-                    def on_item_start(aweme_id: str) -> None:
-                        self.store.mark_unfavorite_status(aweme_id, "running")
-
-                    def on_item(aweme_id: str, ok: bool, err: str) -> None:
-                        nonlocal processed
-                        processed += 1
-                        if ok:
-                            self.store.mark_unfavorite_status(aweme_id, "done")
-                        else:
-                            self.store.mark_unfavorite_status(aweme_id, "failed", err)
-                        with self._lock:
-                            self._unfavorite_progress = f"{processed}/{total}"
-                            self._status_message = f"正在按风控节奏彻底取消收藏（{processed}/{total}）…"
-
-                    stop_combo = self._unfavorite_stop_event
-                    unfav_kwargs: dict[str, Any] = {
-                        "rate_limiter": limiter,
-                        "stop_event": stop_combo,
-                        "on_item_result": on_item,
-                    }
-                    # Pass on_item_start when supported by the browser implementation.
-                    if "on_item_start" in browser.unfavorite_videos.__code__.co_varnames:
-                        unfav_kwargs["on_item_start"] = on_item_start
-                    result = browser.unfavorite_videos(targets, **unfav_kwargs)
-                    if not result.get("logged_in"):
-                        self.store.update_state(
-                            {"logged_in": False, "last_error": str(result.get("message") or "登录态已过期")}
-                        )
-                    elif result.get("risk_aborted"):
-                        self.store.update_state({"last_error": str(result.get("message") or "触发风控已暂停")[:240]})
-                    else:
-                        self.store.update_state({"last_error": ""})
-                    LOGGER.info(
-                        "favorites_unfavorite_done succeeded=%s failed=%s risk=%s",
-                        result.get("succeeded", 0),
-                        result.get("failed", 0),
-                        result.get("risk_aborted", False),
-                    )
-                finally:
-                    browser.close()
+            while batch and not self._shutdown_event.is_set() and not self._unfavorite_stop_event.is_set():
+                total = len(batch)
+                processed = 0
+                risk_aborted = False
+                logged_out = False
+                with self._browser_lock:
+                    if self._shutdown_event.is_set() or self._unfavorite_stop_event.is_set():
+                        return
+                    browser = self._browser_factory(self.store.profile_dir, headless=True)
                     with self._lock:
-                        self._active_browser = None
+                        self._active_browser = browser
+                    try:
+                        browser.start()
+                        limiter = self._rate_limiter_factory()
+
+                        def on_item_start(aweme_id: str) -> None:
+                            self.store.mark_unfavorite_status(aweme_id, "running")
+
+                        def on_item(aweme_id: str, ok: bool, err: str) -> None:
+                            nonlocal processed
+                            processed += 1
+                            if ok:
+                                self.store.mark_unfavorite_status(aweme_id, "done")
+                            else:
+                                self.store.mark_unfavorite_status(aweme_id, "failed", err)
+                            with self._lock:
+                                self._unfavorite_progress = f"{processed}/{total}"
+                                self._status_message = f"正在按风控节奏彻底取消收藏（{processed}/{total}）…"
+
+                        stop_combo = self._unfavorite_stop_event
+                        unfav_kwargs: dict[str, Any] = {
+                            "rate_limiter": limiter,
+                            "stop_event": stop_combo,
+                            "on_item_result": on_item,
+                        }
+                        # Pass on_item_start when supported by the browser implementation.
+                        if "on_item_start" in browser.unfavorite_videos.__code__.co_varnames:
+                            unfav_kwargs["on_item_start"] = on_item_start
+                        result = browser.unfavorite_videos(batch, **unfav_kwargs)
+                        if not result.get("logged_in"):
+                            logged_out = True
+                            self.store.update_state(
+                                {"logged_in": False, "last_error": str(result.get("message") or "登录态已过期")}
+                            )
+                        elif result.get("risk_aborted"):
+                            risk_aborted = True
+                            self.store.update_state({"last_error": str(result.get("message") or "触发风控已暂停")[:240]})
+                        else:
+                            self.store.update_state({"last_error": ""})
+                        LOGGER.info(
+                            "favorites_unfavorite_done succeeded=%s failed=%s risk=%s",
+                            result.get("succeeded", 0),
+                            result.get("failed", 0),
+                            result.get("risk_aborted", False),
+                        )
+                    finally:
+                        browser.close()
+                        with self._lock:
+                            self._active_browser = None
+                if logged_out or risk_aborted or self._shutdown_event.is_set() or self._unfavorite_stop_event.is_set():
+                    break
+                with self._lock:
+                    queued_ids = set(self._pending_unfavorite_ids)
+                    self._pending_unfavorite_ids.clear()
+                if not queued_ids:
+                    break
+                st = self.store.load_state()
+                baseline_id = str(st.get("baseline_aweme_id") or "")
+                batch = [
+                    item
+                    for item in self.store.list_unfavorite_queue()
+                    if item["status"] in {"ready", "failed"}
+                    and item["aweme_id"] != baseline_id
+                    and item["aweme_id"] in queued_ids
+                ]
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("favorites_unfavorite_error detail=%s", str(exc)[:200])
             self.store.update_state({"last_error": f"取消收藏失败：{exc}"[:240]})
         finally:
             self.store.reset_stuck_unfavorite()
             with self._lock:
+                self._pending_unfavorite_ids.clear()
                 self._unfavoriting = False
                 self._unfavorite_progress = ""
                 self._status_message = ""

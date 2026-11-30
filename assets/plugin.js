@@ -138,20 +138,23 @@
     const preparsedCount = Number(st.preparsed_count) || 0;
     const preparseEnabled = Boolean(st.auto_preparse);
 
+    const maxBatch = Math.max(1, Number((workspace().maxBatchLinks && workspace().maxBatchLinks()) || 30));
     summary.textContent = (preparseEnabled || preparsedCount > 0)
       ? `待解析 ${pendingCount} 条 · 已预解析 ${preparsedCount} 条`
       : `待解析 ${pendingCount} 条`;
     loadPreparsedBtn.hidden = preparsedCount === 0;
     loadPreparsedBtn.textContent = `打开预解析 (${preparsedCount})`;
     parsePendingBtn.hidden = pendingCount === 0;
-    parsePendingBtn.textContent = `解析全部 (${pendingCount})`;
+    parsePendingBtn.textContent = pendingCount > maxBatch
+      ? `解析前 ${maxBatch} 条 (共 ${pendingCount} 条)`
+      : `解析全部 (${pendingCount})`;
     // Hide pre-parse trigger completely when pre-parsing is turned OFF.
     preparsePendingBtn.hidden = !preparseEnabled || pendingCount === 0 || Boolean(st.preparsing);
     preparsePendingBtn.textContent = `预解析 (${pendingCount})`;
     clearBtn.disabled = queue.length === 0;
 
     if (!queue.length) {
-      list.innerHTML = '<div class="plugin-queue-empty">暂无新收藏；扫描到后会自动保存，解析后自动清除原链接。</div>';
+      list.innerHTML = '<div class="plugin-queue-empty">暂无新收藏；扫描到后会自动保存，移交解析后自动清除对应记录。</div>';
       return;
     }
 
@@ -217,7 +220,7 @@
     clearBtn.disabled = count === 0 || running;
 
     if (!count) {
-      list.innerHTML = '<div class="plugin-queue-empty">暂无待取消项；获取新链接后会自动加入。</div>';
+      list.innerHTML = '<div class="plugin-queue-empty">暂无待取消项；移交解析后会自动在后台限速取消收藏，完成后自动清除。</div>';
       return;
     }
 
@@ -463,10 +466,11 @@
       btn.disabled = true;
       btn.textContent = '读取中…';
       try {
-        const res = await api().plugin_load_folder_videos(folderId, 40);
+        const res = await api().plugin_load_folder_videos(folderId, 200);
         if (!res.ok) {
           notify(res.message || '读取收藏夹视频失败。');
-          await refreshState({ silent: true });
+          if (res.state) renderState(res.state);
+          else await refreshState({ silent: true });
           return;
         }
         loadedFolderVideos = Array.isArray(res.videos) ? res.videos : [];
@@ -586,18 +590,42 @@
       await loadPreparsedToWorkspace(null);
     });
 
+    async function handOverAndUnfavorite(awemeIds) {
+      const ids = (Array.isArray(awemeIds) ? awemeIds : []).map((id) => String(id || '').trim()).filter(Boolean);
+      if (!ids.length) return;
+      try {
+        const qRes = await api().plugin_delete_queue_items(ids);
+        if (qRes && qRes.state) renderState(qRes.state);
+      } catch {}
+      try {
+        const uRes = await api().plugin_start_unfavorite(ids);
+        if (uRes && uRes.state) renderState(uRes.state);
+      } catch {}
+    }
+
     $('plugin-parse-pending-btn').addEventListener('click', async () => {
       if (!pluginState) return;
-      const links = (pluginState.queue || [])
-        .filter((item) => item.status !== 'preparsed' && item.share_url)
-        .map((item) => item.share_url);
-      if (!links.length) {
+      const pendingItems = (pluginState.queue || [])
+        .filter((item) => item.status !== 'preparsed' && item.share_url);
+      if (!pendingItems.length) {
         notify('没有待解析的原始分享链接。');
         return;
       }
+      const maxBatch = Math.max(1, Number((workspace().maxBatchLinks && workspace().maxBatchLinks()) || 30));
+      const batch = pendingItems.slice(0, maxBatch);
+      const links = batch.map((item) => item.share_url);
+      const ids = batch.map((item) => String(item.aweme_id || '')).filter(Boolean);
+      const remaining = Math.max(0, pendingItems.length - batch.length);
       closePopover();
       const started = await workspace().parseLinksDirectly(links);
-      if (started) notify(`已开始解析 ${links.length} 条新增链接，解析成功后将自动删除原分享链接。`);
+      if (started) {
+        await handOverAndUnfavorite(ids);
+        notify(
+          remaining > 0
+            ? `已移交前 ${links.length} 条链接开始解析，并同步在后台取消对应收藏；剩余 ${remaining} 条待解析。`
+            : `已移交 ${links.length} 条链接开始解析，并同步在后台取消对应收藏。`,
+        );
+      }
     });
 
     $('plugin-preparse-pending-btn').addEventListener('click', async () => {
@@ -631,7 +659,11 @@
         const target = (pluginState.queue || []).find((item) => item.aweme_id === parseBtn.dataset.queueParse);
         if (target && target.share_url) {
           closePopover();
-          await workspace().parseLinksDirectly([target.share_url]);
+          const started = await workspace().parseLinksDirectly([target.share_url]);
+          if (started) {
+            await handOverAndUnfavorite([target.aweme_id]);
+            notify('已移交该条链接开始解析，并同步在后台取消收藏。');
+          }
         }
         return;
       }

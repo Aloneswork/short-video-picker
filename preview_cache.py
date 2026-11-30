@@ -91,6 +91,18 @@ def prune_preview_cache() -> None:
                 continue
 
 
+_REAL_THREADING_HTTP_SERVER = ThreadingHTTPServer
+
+
+class _PreviewHTTPServer(ThreadingHTTPServer):
+    # Python's TCPServer defaults to request_queue_size=5, which overflows
+    # immediately when a WebView renders dozens of thumbnail cards at once and
+    # causes ECONNRESET / broken thumbnails on loopback.
+    request_queue_size = 256
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 class PreviewServer:
     def __init__(self) -> None:
         self.token = secrets.token_urlsafe(24)
@@ -98,26 +110,32 @@ class PreviewServer:
         token = self.token
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
             timeout = 10
+
+            def _send_not_found(self) -> None:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API.
                 parsed = urlparse(self.path)
                 parts = parsed.path.strip("/").split("/")
                 if len(parts) != 2 or not secrets.compare_digest(parts[0], token):
-                    self.send_error(404)
+                    self._send_not_found()
                     return
                 name = unquote(parts[1])
                 if Path(name).name != name:
-                    self.send_error(404)
+                    self._send_not_found()
                     return
                 target = (cache_root / name).resolve()
                 if target.parent != cache_root or not target.is_file():
-                    self.send_error(404)
+                    self._send_not_found()
                     return
                 try:
                     data = target.read_bytes()
                 except OSError:
-                    self.send_error(404)
+                    self._send_not_found()
                     return
                 content_type = (
                     _PREVIEW_MIME_TYPES.get(target.suffix.lower())
@@ -130,12 +148,16 @@ class PreviewServer:
                 self.send_header("Cache-Control", "private, max-age=86400")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
 
             def log_message(self, _format: str, *_args: object) -> None:
                 return
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server_cls = _PreviewHTTPServer if ThreadingHTTPServer is _REAL_THREADING_HTTP_SERVER else ThreadingHTTPServer
+        self._server = server_cls(("127.0.0.1", 0), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True, name="preview-cache")
 
     def start(self) -> None:

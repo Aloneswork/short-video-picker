@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' http://127.0.0.1:* https: data:; media-src http://127.0.0.1:* https:; connect-src 'self' http://127.0.0.1:*; base-uri 'none'; form-action 'none'">
+  <!-- pywebview's macOS WKWebView bridge builds window.pywebview.api via new Function(), which requires 'unsafe-eval' -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; img-src 'self' http://127.0.0.1:* https: data:; media-src http://127.0.0.1:* https:; connect-src 'self' http://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>视频资源整理</title>
   <link rel="icon" href="assets/app-icon.png">
   <link rel="stylesheet" href="assets/app.css">
@@ -101,11 +102,7 @@
             <input id="plugin-auto-preparse-toggle" type="checkbox">
             <span>后台预解析</span>
           </label>
-          <label class="plugin-check-field" title="获取到新收藏分享链接并保存本地后，按风控限速自动彻底取消该视频的抖音收藏（不动基点视频）">
-            <input id="plugin-auto-unfavorite-toggle" type="checkbox">
-            <span>获取链接后自动取消收藏</span>
-          </label>
-          <p class="plugin-hint">限速取消（每条 1~4 秒，3 秒内最多 3 条），不改动基点视频。</p>
+          <p class="plugin-hint">移交解析后自动删除新增记录并在后台限速取消收藏（每条 1~4 秒，3 秒内最多 3 条），不改动基点视频。</p>
         </div>
         <div class="plugin-row">
           <button class="button light" id="plugin-check-now-btn" type="button">立即扫描</button>

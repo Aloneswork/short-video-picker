@@ -47,6 +47,7 @@ from preview_cache import cache_preview
 from platform_support import (
     CREATE_NO_WINDOW,
     IS_WINDOWS,
+    child_process_options,
     cleanup_stale_browser_profiles,
     edge_candidates,
     find_ffmpeg,
@@ -235,7 +236,7 @@ class PublicBrowser:
             self._launch_arguments(browser),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            creationflags=CREATE_NO_WINDOW,
+            **child_process_options(new_group=True),
         )
         deadline = time.monotonic() + BROWSER_START_TIMEOUT
         last_error = ""
@@ -873,6 +874,14 @@ def _is_video_page_url(url: str) -> bool:
 def _canonical_douyin_url(url: str) -> str:
     """Remove share tracking parameters that can stall public-page hydration."""
     parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host in {"douyin.com", "www.douyin.com"}:
+        slides_match = re.search(r"/slides/(\d+)", parsed.path)
+        if slides_match:
+            # www.douyin.com/slides/<id> serves an empty shell page (DY-PAGE-SHELL);
+            # Douyin's real public slides route is www.iesdouyin.com/share/slides/<id>/
+            # (the same route v.douyin.com short links redirect to).
+            return f"https://www.iesdouyin.com/share/slides/{slides_match.group(1)}/"
     if "douyin.com" not in parsed.netloc or not re.search(r"/(?:note|video|slides)/\d+", parsed.path):
         return url
     return parsed._replace(query="", fragment="").geturl()
@@ -948,12 +957,16 @@ def _image_preview_and_hash(url: str) -> tuple[str, int | None]:
         image.save(output, format="JPEG", quality=82, optimize=True)
         preview_data = output.getvalue()
     except Exception:
-        if data.startswith(b"\x89PNG"):
+        if data.startswith(b"\xff\xd8"):
+            mime = "image/jpeg"
+        elif data.startswith(b"\x89PNG"):
             mime = "image/png"
         elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
             mime = "image/webp"
         elif data[4:12] in (b"ftypavif", b"ftypavis"):
             mime = "image/avif"
+        else:
+            raise ValueError("预览图片格式不受支持或内容无效。")
     suffix = {"image/png": ".png", "image/webp": ".webp", "image/avif": ".avif"}.get(mime, ".jpg")
     preview = cache_preview(preview_data, suffix)
     return preview, frame_hash
@@ -1071,12 +1084,18 @@ def enrich_previews_and_duplicates(items: list[MediaItem], debug: list[str]) -> 
             return index, preview, media_hash
         # Embedded detail already provides the exact poster for normal
         # videos and for each Live image. Prefer that stable, lightweight
-        # URL. Local first-frame extraction is only a last resort.
+        # URL, and automatically fall back to local first-frame extraction
+        # if downloading or decoding the poster fails.
         if item.preview_url:
             if item.preview_url.startswith(("http://", "https://")):
-                preview, media_hash = _image_preview_and_hash(item.preview_url)
-                return index, preview, media_hash
-            return index, item.preview_url, None
+                try:
+                    preview, media_hash = _image_preview_and_hash(item.preview_url)
+                    if preview:
+                        return index, preview, media_hash
+                except Exception:
+                    pass
+            else:
+                return index, item.preview_url, None
         preview, frame_hash = _video_preview_and_hash(item.media_url)
         return index, preview, frame_hash
 

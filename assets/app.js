@@ -400,7 +400,7 @@ function mediaCard(item, group, index) {
   if (preview) {
     const src = escapeHtml(preview);
     thumbInner =
-      `<img class="thumb-blur" src="${src}" alt="" aria-hidden="true">`
+      `<img class="thumb-blur" src="${src}" alt="" aria-hidden="true" loading="lazy">`
       + `<img class="thumb-main" src="${src}" alt="${image ? '图片' : '视频首帧'}预览" loading="lazy">`;
   } else {
     thumbInner = image ? '<span class="thumb-empty">🖼</span>' : '';
@@ -769,6 +769,19 @@ function bindResultsDelegation() {
   box.addEventListener('error', (event) => {
     const target = event.target;
     if (!target || !target.classList) return;
+    if (target.tagName === 'IMG' && (target.classList.contains('thumb-main') || target.classList.contains('thumb-blur'))) {
+      const baseSrc = target.dataset.baseSrc || target.getAttribute('src') || '';
+      const attempt = Number(target.dataset.retryCount || 0);
+      if (baseSrc.startsWith('http://127.0.0.1:') && attempt < 2) {
+        target.dataset.baseSrc = baseSrc;
+        target.dataset.retryCount = String(attempt + 1);
+        const sep = baseSrc.includes('?') ? '&' : '?';
+        setTimeout(() => {
+          if (target.isConnected) target.src = `${baseSrc}${sep}retry=${attempt + 1}`;
+        }, attempt === 0 ? 200 : 600);
+        return;
+      }
+    }
     if (target.classList.contains('thumb-blur')) {
       target.remove();
     } else if (target.classList.contains('thumb-main')) {
@@ -1136,6 +1149,9 @@ $('parse').addEventListener('click', async () => {
 window.PickerWorkspace = {
   toast,
   copyToClipboard,
+  maxBatchLinks() {
+    return Math.max(1, Number(state.maxBatchLinks) || 30);
+  },
   closeMainPopovers() {
     closeParseHistory();
     closeDiagnostics();
