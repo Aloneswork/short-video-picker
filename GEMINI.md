@@ -5,15 +5,18 @@
 ## 当前版本与封包状态
 
 - **当前版本**：`v2.12.2`（`Build 47`，见 `version.json`）
-- **最新构建日期**：2026-12-03
+- **最新构建日期**：2026-12-04
 - **macOS arm64 自包含封包（Build 47，最新）**：
   - 应用目录：`dist.nosync/视频资源整理.app`（ad-hoc 临时签名校验通过，`CFBundleVersion = 47`）
   - 发行压缩包：`dist.nosync/视频资源整理-v2.12.2-macOS-arm64.zip`
   - 自检结果：`--runtime-probe`、`--loopback-probe`、`--parser-assistant` 全部通过（0 错误、0 警告）。
-- **Windows x64 自包含封包**：
-  - 源码已与 macOS 完全同步（共用同一套跨平台修复与单元测试），待在 Windows 端运行 `.\build_windows_app.cmd` 重建 `Build 47` 产物。
+- **Windows x64 自包含封包（Build 47，最新，已与 macOS 同步）**：
+  - 应用目录：`dist.nosync/视频资源整理/视频资源整理.exe`
+  - 发行压缩包：`dist.nosync/short-video-picker-v2.12.2-windows-x64.zip`（57,030,975 字节）
+  - SHA-256：`aaf871ce65c8534dc62c3b574facb7363bff0333dcaca7398af9c854bedc2523`（见 `dist.nosync/SHA256SUMS.txt`）
+  - 自检结果：`--runtime-probe`、`--loopback-probe`、`--parser-assistant` 全部通过（0 错误、0 警告）。
 - **测试基线**：
-  - Python `pytest`：119 passed, 7 skipped（macOS，含 `tests/test_favorites_plugin.py`、80 并发缩略图压测、视频首帧兜底、双端登录 Cookie 落盘与登录后 30 秒保留提示单测）
+  - Python `pytest`：macOS 119 passed, 7 skipped；Windows 120 passed, 6 skipped（含 `tests/test_favorites_plugin.py`、80 并发缩略图压测、视频首帧兜底、双端登录 Cookie 落盘与登录后 30 秒保留提示单测）
   - 前端检查：`node --check assets/app-core.js assets/app.js assets/plugin.js` 与 `node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs` 全部通过
 
 ## 版本演进记录

@@ -1,6 +1,6 @@
 # 视频资源整理 v2.12.2（Build 47）
 
-发布日期：2026-11-30
+发布日期：2026-12-04
 
 本版本在 `v2.8.6` 基础上完成了 **Windows x64 完整适配与自包含发行**、**macOS 全功能对齐与稳定性加固**、**主程序模块化与安全加固**，并新增了可选的 **抖音收藏监控附属插件**。
 
@@ -36,13 +36,13 @@
 
 ## 本版验证
 
-- Python 回归测试 **119 passed, 7 skipped**（macOS，覆盖核心解析、断点续传、安全防护、80 并发缩略图压测、视频首帧兜底、双端登录 Cookie 落盘与登录后 30 秒保留确认、桌面桥接及收藏监控插件全流程）。
+- Python 回归测试：macOS **119 passed, 7 skipped**、Windows **120 passed, 6 skipped**（覆盖核心解析、断点续传、安全防护、80 并发缩略图压测、视频首帧兜底、双端登录 Cookie 落盘与登录后 30 秒保留确认、桌面桥接及收藏监控插件全流程）。
 - 前端检查：`node --check assets/app-core.js assets/app.js assets/plugin.js` 与 `node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs` 全部通过。
-- macOS（Build 47）与 Windows 自包含产物均通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告）。
+- macOS（Build 47）与 Windows x64（Build 47）自包含产物均通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告）。
 
 ## 发行与校验说明
 
-- Windows 发行包：`short-video-picker-v2.12.2-windows-x64.zip`（57,016,420 字节）
-- SHA-256：`eb6e83bb00f33768f538239738a2e435e7c140f1b295827ed4ed2acd0db50179`
+- Windows 发行包：`short-video-picker-v2.12.2-windows-x64.zip`（57,030,975 字节）
+- SHA-256：`aaf871ce65c8534dc62c3b574facb7363bff0333dcaca7398af9c854bedc2523`
 - 校验命令（PowerShell）：`Get-FileHash .\short-video-picker-v2.12.2-windows-x64.zip -Algorithm SHA256`（与附件 `SHA256SUMS.txt` 比对）。
 - Windows 包未做代码签名，首次运行可能触发 SmartScreen 提示，核对来源与 SHA-256 后选择「更多信息 → 仍要运行」即可。
