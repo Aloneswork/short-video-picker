@@ -1,4 +1,4 @@
-# 视频资源整理 v2.12.2（Build 45）
+# 视频资源整理 v2.12.2（Build 47）
 
 发布日期：2026-11-30
 
@@ -21,7 +21,10 @@
   - 链接成功移交解析后，立即删除「4. 新发现的收藏」对应记录并同步在后台按风控节奏取消对应收藏；「5. 待取消」分区与「一键取消收藏」手动按钮始终可见，且扫描时会自动把基点上方仍未取消收藏（且未被手动忽略）的视频补入待取消列表。
   - **保留已设置的基点视频**：只要用户指定的基点视频仍在收藏夹中，每次扫描均保持基点不变（不再覆盖为最新视频）；仅当基点被用户自行从收藏夹删除时，才平滑回落至下方的滚动水位视频。
   - 底层优先调用抖音页面原生 `window.axiosInstance`（自动附带 `uifid`、`webid`、`bdms` 签名等认证与防伪头，异常时回退至 XHR）发送 `/aweme/v1/web/aweme/collect/`（`action=0`），受 `UnfavoriteRateLimiter` 严格限速（每条 `1s + 随机 0~3s`，任意 3 秒滑动窗口内最多处理 3 条），遇到风控头、HTTP 403/429 或验证提示时立即自动熔断暂停。
-- **服务端登录态校验 & slides 解析提速**：
+- **服务端登录态校验 & 掉线重登落盘加固 & slides 解析提速**：
+  - 检测到抖音登录成功后不再秒关登录窗口：保留 30 秒并在登录窗口顶部与主程序同步提示开启页面中的「保存登录信息」以延长登录有效期，支持随时手动关窗或点击「立即完成并关闭 / 完成并关闭登录窗」，倒计时结束后自动优雅关窗落盘；
+  - 修复 `DouyinSilentBrowser.close()` 在 CDP `Browser.close` 后未等待进程退出就发送进程组 `SIGTERM` 导致 `NetworkService` 来不及把新登录 Cookie 落盘到 `Default/Cookies`、进而后台验证误判未登录的问题；
+  - 优先附着 `douyin.com` 页面标签、清理历史崩溃恢复状态防多标签干扰、避免登录中途误清刚写入的 Cookie，并补齐服务端登录二次确认与诊断日志；
   - 通过 `/aweme/v1/web/user/profile/self/` 校验真实登录态与用户昵称，修复过期 Cookie 误报与页面占位文案污染；
   - 将 `www.douyin.com/slides/<id>` 统一规范为官方可解析路由 `https://www.iesdouyin.com/share/slides/<id>/`，解决 `DY-PAGE-SHELL` 长时间超时失败问题。
 
@@ -33,9 +36,9 @@
 
 ## 本版验证
 
-- Python 回归测试 **112 passed, 7 skipped**（macOS，覆盖核心解析、断点续传、安全防护、80 并发缩略图压测、视频首帧兜底、桌面桥接及收藏监控插件全流程）。
+- Python 回归测试 **119 passed, 7 skipped**（macOS，覆盖核心解析、断点续传、安全防护、80 并发缩略图压测、视频首帧兜底、双端登录 Cookie 落盘与登录后 30 秒保留确认、桌面桥接及收藏监控插件全流程）。
 - 前端检查：`node --check assets/app-core.js assets/app.js assets/plugin.js` 与 `node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs` 全部通过。
-- macOS（Build 45）与 Windows 自包含产物均通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告）。
+- macOS（Build 47）与 Windows 自包含产物均通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告）。
 
 ## 发行与校验说明
 

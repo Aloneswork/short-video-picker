@@ -736,6 +736,258 @@ class FavoritesPluginTests(unittest.TestCase):
             finally:
                 plugin.shutdown()
 
+    def test_close_waits_for_graceful_process_exit_before_terminating(self):
+        from unittest.mock import MagicMock, patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            browser = DouyinSilentBrowser(Path(tmp) / "profile", headless=False)
+            fake_proc = MagicMock()
+            exited = {"done": False}
+
+            def _poll():
+                return 0 if exited["done"] else None
+
+            def _wait(timeout=None):
+                exited["done"] = True
+                return 0
+
+            fake_proc.poll.side_effect = _poll
+            fake_proc.wait.side_effect = _wait
+            browser.process = fake_proc
+
+            fake_cdp = MagicMock()
+            with (
+                patch.object(browser, "_cdp_browser_ws", side_effect=["ws://127.0.0.1:9999/devtools/browser/1", ""]),
+                patch("plugins.douyin_favorites._CDP", return_value=fake_cdp),
+                patch("plugins.douyin_favorites.websocket", object()),
+                patch("plugins.douyin_favorites.terminate_process_tree") as mock_kill,
+            ):
+                browser.close()
+
+            fake_cdp.call.assert_called_once_with("Browser.close", timeout=3)
+            fake_proc.wait.assert_called_once_with(timeout=12)
+            mock_kill.assert_not_called()
+
+    def test_close_waits_for_windows_detached_relaunch_cdp_shutdown(self):
+        from unittest.mock import MagicMock, patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            browser = DouyinSilentBrowser(Path(tmp) / "profile", headless=False)
+            # Simulate Windows Edge compat stub having already exited with 0 while
+            # the relaunched detached browser PID still owns the CDP endpoint.
+            stub_proc = MagicMock()
+            stub_proc.poll.return_value = 0
+            browser.process = stub_proc
+
+            fake_cdp = MagicMock()
+            with (
+                patch.object(
+                    browser,
+                    "_cdp_browser_ws",
+                    side_effect=[
+                        "ws://127.0.0.1:9999/devtools/browser/1",  # initial connect
+                        "ws://127.0.0.1:9999/devtools/browser/1",  # still flushing
+                        "",  # CDP closed cleanly
+                        "",  # final orphan check
+                    ],
+                ),
+                patch("plugins.douyin_favorites._CDP", return_value=fake_cdp),
+                patch("plugins.douyin_favorites.websocket", object()),
+                patch("plugins.douyin_favorites.time.sleep", lambda _s: None),
+                patch.object(browser, "_terminate_orphaned_profile_browsers") as mock_orphan,
+            ):
+                browser.close()
+
+            fake_cdp.call.assert_called_once_with("Browser.close", timeout=3)
+            mock_orphan.assert_not_called()
+
+    def test_connect_existing_page_prefers_douyin_favorites_tab(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            browser = DouyinSilentBrowser(Path(tmp) / "profile", headless=False)
+            targets = [
+                {"id": "t1", "type": "page", "url": "edge://newtab/", "webSocketDebuggerUrl": "ws://127.0.0.1/t1"},
+                {"id": "t2", "type": "page", "url": "https://www.douyin.com/", "webSocketDebuggerUrl": "ws://127.0.0.1/t2"},
+                {
+                    "id": "t3",
+                    "type": "page",
+                    "url": "https://www.douyin.com/user/self?showTab=favorite_collection",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1/t3",
+                },
+            ]
+            with (
+                patch.object(browser, "_request_json", return_value=targets),
+                patch("plugins.douyin_favorites._CDP", side_effect=lambda url: url),
+            ):
+                chosen = browser.connect_existing_page()
+            self.assertEqual(chosen, "ws://127.0.0.1/t3")
+            self.assertEqual(browser._page_target_id, "t3")
+
+    def test_sanitize_crash_exit_type_resets_crashed_preferences(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp) / "profile"
+            prefs = prof / "Default" / "Preferences"
+            prefs.parent.mkdir(parents=True, exist_ok=True)
+            prefs.write_text(
+                json.dumps({"profile": {"exit_type": "Crashed", "exited_cleanly": False}}),
+                encoding="utf-8",
+            )
+            browser = DouyinSilentBrowser(prof, headless=False)
+            browser._sanitize_crash_exit_type()
+            updated = json.loads(prefs.read_text(encoding="utf-8"))
+            self.assertEqual(updated["profile"]["exit_type"], "Normal")
+            self.assertTrue(updated["profile"]["exited_cleanly"])
+
+    def test_login_session_does_not_wipe_mid_login_cookies_and_accepts_confirmed_server_login(self):
+        from unittest.mock import MagicMock, patch
+
+        cdp_calls: list[str] = []
+
+        class _MidLoginBrowser(_FakeBrowser):
+            def __init__(self, profile_dir, *, headless=True):
+                super().__init__(profile_dir, headless=headless, logged_in=True, account_name="测试用户")
+                self.poll_step = 0
+
+            def is_running(self):
+                return True
+
+            def connect_existing_page(self):
+                self.poll_step += 1
+                client = MagicMock()
+                client.call.side_effect = lambda method, *a, **kw: cdp_calls.append(method) or {}
+                return client
+
+            def has_douyin_auth_cookies(self, client):
+                # Poll 1: clean login page without cookies.
+                # Poll 2+: user just scanned QR, cookies appeared.
+                return self.poll_step >= 2
+
+            def verify_server_session(self, client):
+                # Poll 2: transient logged_out while handshake settles (must NOT wipe cookies!)
+                # Poll 3 & 4: authoritative logged_in even while stale DOM still says 未登录.
+                if self.poll_step == 2:
+                    return "logged_out", ""
+                return "logged_in", "测试用户"
+
+            def _eval_json(self, client, expression, timeout=8, *, await_promise=False):
+                return json.dumps({"hasLoginModal": True, "h1": "未登录"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = DouyinFavoritesPlugin(
+                plugin_dir=tmp,
+                browser_factory=lambda prof, *, headless=True: _MidLoginBrowser(prof, headless=headless),
+            )
+            try:
+                with (
+                    patch("plugins.douyin_favorites.LOGIN_POLL_INTERVAL_SECONDS", 0.01),
+                    patch("plugins.douyin_favorites.LOGIN_POST_SUCCESS_HOLD_SECONDS", 0),
+                    patch("plugins.douyin_favorites.time.sleep", lambda _s: None),
+                ):
+                    plugin._run_login_session(clear_existing=False)
+                self.assertNotIn("Network.clearBrowserCookies", cdp_calls)
+                st = plugin.get_state()
+                self.assertTrue(st["logged_in"])
+                self.assertEqual(st["account_name"], "测试用户")
+            finally:
+                plugin.shutdown()
+
+    def test_login_session_holds_window_for_save_login_switch_until_user_finishes(self):
+        from unittest.mock import MagicMock, patch
+
+        banner_scripts: list[str] = []
+
+        class _HoldLoginBrowser(_FakeBrowser):
+            def __init__(self, profile_dir, *, headless=True):
+                super().__init__(profile_dir, headless=headless, logged_in=True, account_name="保持登录测试")
+                self.hold_evals = 0
+
+            def is_running(self):
+                return True
+
+            def connect_existing_page(self):
+                return MagicMock()
+
+            def has_douyin_auth_cookies(self, client):
+                return True
+
+            def verify_server_session(self, client):
+                return "logged_in", "保持登录测试"
+
+            def _eval_json(self, client, expression, timeout=8, *, await_promise=False):
+                if "__svp_login_hold_banner" in expression:
+                    banner_scripts.append(expression)
+                    self.hold_evals += 1
+                    # Simulate user clicking "立即完成并关闭" on the 2nd banner poll.
+                    return self.hold_evals >= 2
+                return json.dumps({"hasLoginModal": False, "h1": "保持登录测试"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = DouyinFavoritesPlugin(
+                plugin_dir=tmp,
+                browser_factory=lambda prof, *, headless=True: _HoldLoginBrowser(prof, headless=headless),
+            )
+            try:
+                with (
+                    patch("plugins.douyin_favorites.LOGIN_POLL_INTERVAL_SECONDS", 0.02),
+                    patch("plugins.douyin_favorites.LOGIN_POST_SUCCESS_HOLD_SECONDS", 5.0),
+                ):
+                    plugin._run_login_session(clear_existing=False)
+                self.assertGreaterEqual(len(banner_scripts), 2)
+                self.assertIn("保存登录信息", banner_scripts[0])
+                st = plugin.get_state()
+                self.assertTrue(st["logged_in"])
+                self.assertFalse(st["login_in_progress"])
+                self.assertFalse(st["login_detected"])
+                self.assertEqual(st["account_name"], "保持登录测试")
+            finally:
+                plugin.shutdown()
+
+    def test_login_session_hold_auto_closes_when_countdown_expires(self):
+        from unittest.mock import MagicMock, patch
+
+        banner_count = {"n": 0}
+
+        class _CountdownBrowser(_FakeBrowser):
+            def __init__(self, profile_dir, *, headless=True):
+                super().__init__(profile_dir, headless=headless, logged_in=True, account_name="倒计时测试")
+
+            def is_running(self):
+                return True
+
+            def connect_existing_page(self):
+                return MagicMock()
+
+            def has_douyin_auth_cookies(self, client):
+                return True
+
+            def verify_server_session(self, client):
+                return "logged_in", "倒计时测试"
+
+            def _eval_json(self, client, expression, timeout=8, *, await_promise=False):
+                if "__svp_login_hold_banner" in expression:
+                    banner_count["n"] += 1
+                    return False
+                return json.dumps({"hasLoginModal": False, "h1": "倒计时测试"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = DouyinFavoritesPlugin(
+                plugin_dir=tmp,
+                browser_factory=lambda prof, *, headless=True: _CountdownBrowser(prof, headless=headless),
+            )
+            try:
+                with (
+                    patch("plugins.douyin_favorites.LOGIN_POLL_INTERVAL_SECONDS", 0.02),
+                    patch("plugins.douyin_favorites.LOGIN_POST_SUCCESS_HOLD_SECONDS", 0.08),
+                ):
+                    plugin._run_login_session(clear_existing=False)
+                self.assertGreaterEqual(banner_count["n"], 1)
+                st = plugin.get_state()
+                self.assertTrue(st["logged_in"])
+                self.assertEqual(st["account_name"], "倒计时测试")
+            finally:
+                plugin.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

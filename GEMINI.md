@@ -4,16 +4,16 @@
 
 ## 当前版本与封包状态
 
-- **当前版本**：`v2.12.2`（`Build 45`，见 `version.json`）
-- **最新构建日期**：2026-11-30
-- **macOS arm64 自包含封包（Build 45，最新）**：
-  - 应用目录：`dist.nosync/视频资源整理.app`（ad-hoc 临时签名校验通过，`CFBundleVersion = 45`）
+- **当前版本**：`v2.12.2`（`Build 47`，见 `version.json`）
+- **最新构建日期**：2026-12-03
+- **macOS arm64 自包含封包（Build 47，最新）**：
+  - 应用目录：`dist.nosync/视频资源整理.app`（ad-hoc 临时签名校验通过，`CFBundleVersion = 47`）
   - 发行压缩包：`dist.nosync/视频资源整理-v2.12.2-macOS-arm64.zip`
   - 自检结果：`--runtime-probe`、`--loopback-probe`、`--parser-assistant` 全部通过（0 错误、0 警告）。
 - **Windows x64 自包含封包**：
-  - 源码已与 macOS 完全同步（共用同一套跨平台修复与单元测试），待在 Windows 端运行 `.\build_windows_app.cmd` 重建 `Build 45` 产物。
+  - 源码已与 macOS 完全同步（共用同一套跨平台修复与单元测试），待在 Windows 端运行 `.\build_windows_app.cmd` 重建 `Build 47` 产物。
 - **测试基线**：
-  - Python `pytest`：112 passed, 7 skipped（macOS，含 `tests/test_favorites_plugin.py`、80 并发缩略图压测与视频首帧兜底单测）
+  - Python `pytest`：119 passed, 7 skipped（macOS，含 `tests/test_favorites_plugin.py`、80 并发缩略图压测、视频首帧兜底、双端登录 Cookie 落盘与登录后 30 秒保留提示单测）
   - 前端检查：`node --check assets/app-core.js assets/app.js assets/plugin.js` 与 `node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs` 全部通过
 
 ## 版本演进记录
@@ -25,12 +25,15 @@
 - **v2.11.2（Build 38）**：修复 Windows 下从打包 GUI 启动 Edge 时兼容层自重启拉起新 PID 并令原启动桩返回状态码 `0` 导致程序误判“提前退出（状态 0）”与失去 CDP 监听/登录识别的问题；新增 `--edge-skip-compat-layer-relaunch`、退出码 `0` 的 CDP 端口宽限探测、CDP `Browser.close` 优雅关闭与残留同目录进程清理，以及 UI「检测登录状态」入口与空收藏夹列表快速返回优化。
 - **v2.12.0（Build 39）**：预解析改为默认关闭并在关闭时完全隐藏相关操作按钮；简化优化全部插件按钮文案；新增「解析成功后彻底取消收藏」（可勾选自动 + 「一键彻底取消收藏」手动按钮），内置基点视频保护锁与防风控限速器 `UnfavoriteRateLimiter`（每条 `1s + 随机 0~3s`，任意 3 秒滑动窗口内最多 3 条，遇风控自动熔断暂停）。
 - **v2.12.1（Build 40）**：移除输入区重复的收藏监控胶囊，仅保留顶栏「收藏监控」单一入口；指定基点视频后自动收起候选列表并支持通过「收起列表」手动收回；当前基点视频名称不再拼接 ID，并限制最多显示 2 排超出自动省略。
-- **v2.12.2（Build 41 → 45，双端对齐与核心稳定性修复）**：
+- **v2.12.2（Build 41 → 47，双端对齐与核心稳定性修复）**：
   - **macOS 完整适配与关键修复**：
     - `index.html` CSP `script-src` 补充 `'unsafe-eval'`，解决 macOS WKWebView 拦截 `pywebview 6.2.1` 动态 `new Function()` 桥接导致 `window.pywebview.api` 全空的问题；
     - `platform_support.py` / `public_browser.py` / `plugins/douyin_favorites.py` 补齐 POSIX 独立进程组（`start_new_session=True`）与 `pgid != os.getpgrp()` 兜底防护，防止关闭 Edge 时误杀主应用；
     - macOS 登录窗与后台无头扫描统一 `--use-mock-keychain`（保证 Cookie 加解密一致且无 Keychain 弹窗），补齐 macOS 孤儿插件 Edge 清理与关闭登录窗（0 页面）自动退出逻辑，支持 `~/Applications/Microsoft Edge.app`。
-  - **登录校验与全量基点扫描修复（双端通用）**：
+  - **登录校验、掉线重登 Cookie 落盘与全量基点扫描修复（双端通用）**：
+    - 登录成功后不再秒关登录窗：增加 30 秒保留期（`LOGIN_POST_SUCCESS_HOLD_SECONDS = 30`），在抖音登录窗顶部注入悬浮倒计时横幅并在主程序同步提示开启页面中的「保存登录信息」以延长登录态，支持随时手动关窗或点击「立即完成并关闭 / 完成并关闭登录窗」提前落盘完成；
+    - 修复 `DouyinSilentBrowser.close()` 在 CDP `Browser.close` 后立即发送进程组 `SIGTERM` 中断 `NetworkService` 刷盘导致新登录 Cookie 丢失（`Default/Cookies` 未更新、`RunningChromeVersion` 残留）的问题：先等待浏览器进程优雅退出（最长 12 秒）确保 Cookie 与 SQLite 日志完全落盘；
+    - 升级 `connect_existing_page()` 优先附着 `douyin.com` 标签页，登录窗启动前清理历史 `exit_type: Crashed` 并传入 `--hide-crash-restore-bubble` 防止多标签崩溃恢复干扰，避免登录中途误清刚写入的 Cookie，并补齐服务端登录二次确认与结构化日志；
     - 新增 `verify_server_session()` 基于 `/aweme/v1/web/user/profile/self/` 做服务端真实登录态校验（修复仅凭过期 Cookie 误报 `已登录 · 未登录` 及 `/passport/web/account/info/` 返回 `1011` 误判的问题）；
     - 修复收藏夹滚动截断（滚动到底部 + `SCROLL_IDLE_ROUNDS = 6` + 动态顺延超时 + 增量扫描 `max_items=None`），从前往后一直读到命中基点或读完为止。
   - **slides 路由解析提速 40 倍（双端通用）**：

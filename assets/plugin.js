@@ -11,6 +11,7 @@
   let baselinePickerOpen = false;
   let pollTimer = 0;
   let busyOperation = false;
+  let loginDetectedNotified = false;
 
   function notify(message) {
     if (workspace().toast) workspace().toast(message);
@@ -285,10 +286,18 @@
       metaNode.textContent = '插件默认关闭；打开开关后将随主程序自动启停隐式监控。';
     }
 
+    const loginDetected = Boolean(st.login_in_progress && st.login_detected);
+    if (loginDetected && !loginDetectedNotified) {
+      loginDetectedNotified = true;
+      notify('已检测到抖音登录成功！建议先在登录窗口开启「保存登录信息」，完成后可手动关闭窗口（约 30 秒后自动关闭）。');
+    } else if (!loginDetected) {
+      loginDetectedNotified = false;
+    }
+
     const accountChip = $('plugin-account-status');
-    accountChip.className = `plugin-chip${st.logged_in ? ' ok' : ''}`;
+    accountChip.className = `plugin-chip${(st.logged_in || loginDetected) ? ' ok' : ''}`;
     accountChip.textContent = st.login_in_progress
-      ? '登录中…'
+      ? (loginDetected ? '已登录 · 待关窗' : '登录中…')
       : (st.logged_in ? (st.account_name ? `已登录 · ${st.account_name}` : '已登录') : '未登录');
 
     $('plugin-login-btn').textContent = st.logged_in ? '重新登录' : '登录抖音';
@@ -298,7 +307,9 @@
       verifyBtn.hidden = Boolean(st.login_in_progress);
       verifyBtn.disabled = Boolean(st.login_in_progress || busyOperation);
     }
-    $('plugin-cancel-login-btn').hidden = !st.login_in_progress;
+    const cancelLoginBtn = $('plugin-cancel-login-btn');
+    cancelLoginBtn.hidden = !st.login_in_progress;
+    cancelLoginBtn.textContent = loginDetected ? '完成并关闭登录窗' : '关闭登录窗';
     $('plugin-logout-btn').hidden = !st.logged_in || Boolean(st.login_in_progress);
 
     renderFolders(st);

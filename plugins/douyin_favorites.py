@@ -15,6 +15,7 @@ import base64
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -69,6 +70,7 @@ WATERMARK_LIMIT = 50
 SEEN_IDS_LIMIT = 5000
 LOGIN_POLL_INTERVAL_SECONDS = 1.2
 LOGIN_TIMEOUT_SECONDS = 300
+LOGIN_POST_SUCCESS_HOLD_SECONDS = 30
 HEADLESS_NAV_TIMEOUT_SECONDS = 35
 HEADLESS_SCAN_MAX_SECONDS = 180
 SCAN_HARD_ITEM_LIMIT = 5000
@@ -1062,7 +1064,7 @@ class DouyinSilentBrowser:
                 # Prevent Edge's Windows compat-layer stub from relaunching
                 # into a detached PID and exiting the launcher process with 0.
                 arguments.append("--edge-skip-compat-layer-relaunch")
-            arguments.extend(["--new-window", initial_url])
+            arguments.extend(["--hide-crash-restore-bubble", "--new-window", initial_url])
         return arguments
 
     def _request_json(self, path: str, method: str = "GET", timeout: float = 2.0) -> Any:
@@ -1142,13 +1144,53 @@ class DouyinSilentBrowser:
             except OSError:
                 pass
         if matched_pids:
-            time.sleep(0.3)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                alive = False
+                for pid in matched_pids:
+                    try:
+                        os.kill(pid, 0)
+                        alive = True
+                    except OSError:
+                        pass
+                if not alive:
+                    break
+                time.sleep(0.1)
             for pid in matched_pids:
                 try:
                     os.kill(pid, 0)
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
+
+    def _sanitize_crash_exit_type(self) -> None:
+        """Mark prior unclean exit as Normal so Edge does not auto-restore stale tabs."""
+        prefs_path = self.profile_dir / "Default" / "Preferences"
+        if not prefs_path.is_file():
+            return
+        try:
+            raw = prefs_path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        profile_section = data.get("profile")
+        if not isinstance(profile_section, dict):
+            return
+        if profile_section.get("exit_type") == "Normal" and profile_section.get("exited_cleanly") is True:
+            return
+        profile_section["exit_type"] = "Normal"
+        profile_section["exited_cleanly"] = True
+        tmp_path = prefs_path.with_suffix(".tmp")
+        try:
+            tmp_path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp_path, prefs_path)
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def start(self, initial_url: str = "about:blank") -> None:
         browser = next((path for path in BROWSERS if os.path.exists(path)), "")
@@ -1159,6 +1201,8 @@ class DouyinSilentBrowser:
         # keeps this plugin's isolated profile locked (which would cause Edge
         # to hand off and exit 0 immediately without opening CDP).
         self._terminate_orphaned_profile_browsers()
+        if not self.headless:
+            self._sanitize_crash_exit_type()
         popen_kwargs: dict[str, Any] = {
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
@@ -1203,46 +1247,94 @@ class DouyinSilentBrowser:
         return bool(self._cdp_browser_ws(timeout=1.0))
 
     def close(self) -> None:
-        # Prefer graceful CDP Browser.close so cookies flush cleanly to disk
-        # and even a relaunched Windows Edge PID shuts down cleanly.
+        # Prefer graceful CDP Browser.close and wait for Edge to exit on its own
+        # BEFORE sending any OS signal. Edge closes its CDP HTTP server (~50ms)
+        # while NetworkService is still flushing Default/Cookies and SQLite
+        # journals (~300-500ms); interrupting it early with SIGTERM/killpg
+        # silently drops freshly-acquired login cookies.
         browser_ws = self._cdp_browser_ws(timeout=1.0)
+        sent_browser_close = False
         if browser_ws and websocket is not None:
             try:
                 client = _CDP(browser_ws)
                 try:
                     client.call("Browser.close", timeout=3)
+                    sent_browser_close = True
                 finally:
                     client.close()
             except Exception:
                 pass
-            for _ in range(15):
+        waited_for_process = False
+        if self.process is not None:
+            if self.process.poll() is None:
+                waited_for_process = True
+                if sent_browser_close:
+                    try:
+                        self.process.wait(timeout=12)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if self.process.poll() is None:
+                    terminate_process_tree(self.process, force=False)
+                    try:
+                        self.process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        terminate_process_tree(self.process, force=True)
+                        try:
+                            self.process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pass
+            self.process = None
+        if sent_browser_close and not waited_for_process:
+            # Handle detached relaunch PIDs (e.g., Windows Edge stub exiting 0):
+            # wait for CDP to drop AND profile lock markers to clear so cookies flush.
+            for _ in range(25):
                 if not self._cdp_browser_ws(timeout=0.3):
                     break
                 time.sleep(0.15)
-        if self.process is not None:
-            if self.process.poll() is None:
-                terminate_process_tree(self.process, force=False)
-                try:
-                    self.process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    terminate_process_tree(self.process, force=True)
-                    try:
-                        self.process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        pass
-            self.process = None
+            lock_markers = (
+                self.profile_dir / "RunningChromeVersion",
+                self.profile_dir / "SingletonLock",
+                self.profile_dir / "lockfile",
+            )
+            if any(os.path.lexists(marker) for marker in lock_markers):
+                flush_deadline = time.monotonic() + 4.0
+                while time.monotonic() < flush_deadline:
+                    if not any(os.path.lexists(marker) for marker in lock_markers):
+                        break
+                    time.sleep(0.15)
+            else:
+                time.sleep(0.8)
         if self._cdp_browser_ws(timeout=0.5):
             self._terminate_orphaned_profile_browsers()
         self._page_target_id = ""
 
+    @staticmethod
+    def _rank_page_target(target: dict[str, Any]) -> tuple[int, str]:
+        url = str(target.get("url") or "").strip().lower()
+        if "douyin.com" in url and "/user/self" in url:
+            return (0, url)
+        if "douyin.com" in url or "iesdouyin.com" in url:
+            return (1, url)
+        if url.startswith(("https://", "http://")):
+            return (2, url)
+        return (3, url)
+
     def connect_existing_page(self) -> _CDP:
-        """Connect to the primary open page target (used for interactive login)."""
+        """Connect to the primary open Douyin page target (used for interactive login)."""
         targets = self._request_json("/json/list", timeout=3)
-        for target in targets if isinstance(targets, list) else []:
-            if target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
-                self._page_target_id = str(target.get("id") or "")
-                return _CDP(str(target["webSocketDebuggerUrl"]))
-        raise RuntimeError("未找到可用的浏览器页面标签。")
+        page_targets = [
+            target
+            for target in (targets if isinstance(targets, list) else [])
+            if isinstance(target, dict)
+            and target.get("type") == "page"
+            and target.get("webSocketDebuggerUrl")
+        ]
+        if not page_targets:
+            raise RuntimeError("未找到可用的浏览器页面标签。")
+        page_targets.sort(key=self._rank_page_target)
+        chosen = page_targets[0]
+        self._page_target_id = str(chosen.get("id") or "")
+        return _CDP(str(chosen["webSocketDebuggerUrl"]))
 
     def open_silent_page(self) -> _CDP:
         """Open a fresh page target with audio muted, playback disabled, and media blocked."""
@@ -1311,21 +1403,35 @@ class DouyinSilentBrowser:
 
     @staticmethod
     def has_douyin_auth_cookies(client: _CDP) -> bool:
+        def _has_valid_auth(cookies: list[dict[str, Any]], *, check_domain: bool = False) -> bool:
+            for cookie in cookies:
+                if not isinstance(cookie, dict):
+                    continue
+                if check_domain:
+                    domain = str(cookie.get("domain") or "").lower().lstrip(".")
+                    if not (domain.endswith("douyin.com") or domain.endswith("iesdouyin.com")):
+                        continue
+                name = str(cookie.get("name") or "").lower()
+                value = str(cookie.get("value") or "").strip()
+                if name in _AUTH_COOKIE_NAMES and len(value) >= 8:
+                    return True
+            return False
+
         try:
             result = client.call(
                 "Network.getCookies",
-                {"urls": ["https://www.douyin.com/"]},
+                {"urls": ["https://www.douyin.com/", "https://sso.douyin.com/"]},
                 timeout=5,
             )
+            if _has_valid_auth(result.get("cookies") or []):
+                return True
+        except Exception:
+            pass
+        try:
+            all_result = client.call("Network.getAllCookies", timeout=5)
+            return _has_valid_auth(all_result.get("cookies") or [], check_domain=True)
         except Exception:
             return False
-        cookies = result.get("cookies") or []
-        for cookie in cookies:
-            name = str(cookie.get("name") or "").lower()
-            value = str(cookie.get("value") or "").strip()
-            if name in _AUTH_COOKIE_NAMES and len(value) >= 8:
-                return True
-        return False
 
     @staticmethod
     def _eval_json(client: _CDP, expression: str, timeout: float = 8, *, await_promise: bool = False) -> Any:
@@ -1394,6 +1500,75 @@ class DouyinSilentBrowser:
         if state not in {"logged_in", "logged_out", "not_ready", "unknown"}:
             state = "unknown"
         return state, _clean_account_nickname(parsed.get("nickname"))
+
+    @staticmethod
+    def _login_hold_banner_js(remaining_seconds: int) -> str:
+        secs = max(0, int(remaining_seconds))
+        return f"""
+        (() => {{
+          try {{
+            if (window.__svpLoginFinishNow) return true;
+            const id = '__svp_login_hold_banner';
+            let bar = document.getElementById(id);
+            const msg = '✅ 已检测到抖音登录成功！建议先开启页面中的「保存登录信息」以延长登录态，完成后直接关闭此窗口即可（约 {secs} 秒后自动关闭）。';
+            if (!bar) {{
+              bar = document.createElement('div');
+              bar.id = id;
+              Object.assign(bar.style, {{
+                position: 'fixed',
+                top: '14px',
+                left: '50%',
+                transform: 'translateX(-50%)',
+                zIndex: '2147483647',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '12px',
+                maxWidth: '92vw',
+                padding: '10px 16px',
+                borderRadius: '12px',
+                background: 'rgba(17, 24, 39, 0.94)',
+                color: '#ffffff',
+                fontSize: '13px',
+                lineHeight: '1.45',
+                fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif',
+                boxShadow: '0 10px 30px rgba(0, 0, 0, 0.32)',
+                border: '1px solid rgba(255, 255, 255, 0.16)',
+              }});
+              const text = document.createElement('span');
+              text.id = id + '_text';
+              text.textContent = msg;
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.textContent = '立即完成并关闭';
+              Object.assign(btn.style, {{
+                flexShrink: '0',
+                padding: '5px 12px',
+                borderRadius: '8px',
+                border: 'none',
+                background: '#4f46e5',
+                color: '#ffffff',
+                fontSize: '12px',
+                fontWeight: '600',
+                cursor: 'pointer',
+              }});
+              btn.addEventListener('click', () => {{
+                window.__svpLoginFinishNow = true;
+                btn.disabled = true;
+                btn.textContent = '正在关闭…';
+              }});
+              bar.appendChild(text);
+              bar.appendChild(btn);
+              (document.body || document.documentElement).appendChild(bar);
+            }} else {{
+              const text = document.getElementById(id + '_text');
+              if (text) text.textContent = msg;
+            }}
+            return Boolean(window.__svpLoginFinishNow);
+          }} catch {{
+            return false;
+          }}
+        }})()
+        """
 
     def _collect_network_responses(
         self,
@@ -2196,6 +2371,8 @@ class DouyinFavoritesPlugin:
 
         self._checking = False
         self._login_in_progress = False
+        self._login_detected = False
+        self._login_finish_event = threading.Event()
         self._preparsing = False
         self._unfavoriting = False
         self._pending_unfavorite_ids: set[str] = set()
@@ -2229,6 +2406,7 @@ class DouyinFavoritesPlugin:
         self._shutdown_event.set()
         self._monitor_stop_event.set()
         self._unfavorite_stop_event.set()
+        self._login_finish_event.set()
         self._wake_event.set()
         with self._lock:
             login_browser = self._login_browser
@@ -2246,6 +2424,7 @@ class DouyinFavoritesPlugin:
         with self._lock:
             self._monitor_thread = None
             self._login_in_progress = False
+            self._login_detected = False
             self._checking = False
             self._preparsing = False
             self._unfavoriting = False
@@ -2325,6 +2504,7 @@ class DouyinFavoritesPlugin:
         with self._lock:
             checking = self._checking
             login_in_progress = self._login_in_progress
+            login_detected = self._login_detected
             preparsing = self._preparsing
             unfavoriting = self._unfavoriting
             unfavorite_progress = self._unfavorite_progress
@@ -2337,7 +2517,11 @@ class DouyinFavoritesPlugin:
             monitor_label = "未开启（默认关闭）"
         elif login_in_progress:
             monitor_phase = "logging_in"
-            monitor_label = "等待在独立登录窗口中完成抖音登录…"
+            monitor_label = (
+                "已检测到登录成功 · 可先开启「保存登录信息」后关闭窗口"
+                if login_detected
+                else "等待在独立登录窗口中完成抖音登录…"
+            )
         elif not state["logged_in"]:
             monitor_phase = "needs_login"
             monitor_label = "已开启 · 请先登录抖音"
@@ -2376,6 +2560,7 @@ class DouyinFavoritesPlugin:
             "next_check_at": next_check_at,
             "checking": checking,
             "login_in_progress": login_in_progress,
+            "login_detected": login_detected,
             "preparsing": preparsing,
             "unfavoriting": unfavoriting,
             "unfavorite_progress": unfavorite_progress,
@@ -2428,7 +2613,9 @@ class DouyinFavoritesPlugin:
             if self._login_in_progress:
                 return {"ok": True, "message": "登录窗口已打开，请在弹出窗口中完成抖音登录。"}
             self._login_in_progress = True
-            self._status_message = "请在弹出的独立登录窗口中扫码或验证码登录抖音，完成后窗口会自动关闭。"
+            self._login_detected = False
+            self._login_finish_event.clear()
+            self._status_message = "请在弹出的独立登录窗口中扫码或验证码登录抖音，登录成功后将保留 30 秒方便开启「保存登录信息」。"
         self.store.update_state({"last_error": ""})
         self._login_thread = threading.Thread(
             target=self._run_login_session,
@@ -2441,6 +2628,7 @@ class DouyinFavoritesPlugin:
 
     def _run_login_session(self, *, clear_existing: bool = False) -> None:
         browser = self._browser_factory(self.store.profile_dir, headless=False)
+        LOGGER.info("favorites_login_start clear_existing=%s", bool(clear_existing))
         with self._browser_lock:
             with self._lock:
                 self._login_browser = browser
@@ -2451,8 +2639,11 @@ class DouyinFavoritesPlugin:
                 nickname = ""
                 silent_guard_injected = False
                 stale_cookies_cleared = False
+                initial_stale_check_done = False
                 seen_page = False
                 missing_page_rounds = 0
+                poll_round = 0
+                consecutive_server_logged_in = 0
                 while time.monotonic() < deadline and not self._shutdown_event.is_set():
                     if not browser.is_running():
                         break
@@ -2469,6 +2660,7 @@ class DouyinFavoritesPlugin:
                         continue
                     seen_page = True
                     missing_page_rounds = 0
+                    poll_round += 1
                     try:
                         if not silent_guard_injected:
                             try:
@@ -2491,26 +2683,48 @@ class DouyinFavoritesPlugin:
                                 client.call("Network.enable", timeout=5)
                                 client.call("Network.clearBrowserCookies", timeout=5)
                                 client.call("Page.navigate", {"url": DOUYIN_FAVORITES_URL}, timeout=15)
+                                LOGGER.info("favorites_login_cleared_existing_cookies")
                             except Exception:
                                 pass
                             stale_cookies_cleared = True
+                            initial_stale_check_done = True
                             time.sleep(1.5)
                             continue
-                        if browser.has_douyin_auth_cookies(client):
+
+                        has_auth = browser.has_douyin_auth_cookies(client)
+                        if not has_auth and not initial_stale_check_done:
+                            # Profile already started cleanly without auth cookies;
+                            # never auto-wipe freshly arriving cookies mid-login.
+                            initial_stale_check_done = True
+                            stale_cookies_cleared = True
+
+                        should_verify_server = has_auth or (poll_round % 3 == 0)
+                        if should_verify_server:
                             server_state, server_nick = browser.verify_server_session(client)
-                            if server_state == "logged_out" and not stale_cookies_cleared:
-                                # Existing cookies in the profile were already rejected by Douyin;
-                                # wipe them once so the login window displays a clean QR/SMS prompt.
+                            if (
+                                has_auth
+                                and server_state == "logged_out"
+                                and not stale_cookies_cleared
+                                and not initial_stale_check_done
+                            ):
+                                # Existing cookies in the profile were already rejected by Douyin
+                                # at startup; wipe them once so the window shows a clean QR/SMS prompt.
                                 try:
                                     client.call("Network.enable", timeout=5)
                                     client.call("Network.clearBrowserCookies", timeout=5)
                                     client.call("Page.navigate", {"url": DOUYIN_FAVORITES_URL}, timeout=15)
+                                    LOGGER.info("favorites_login_cleared_stale_cookies")
                                 except Exception:
                                     pass
                                 stale_cookies_cleared = True
+                                initial_stale_check_done = True
+                                consecutive_server_logged_in = 0
                                 time.sleep(1.5)
                                 continue
+                            if server_state != "not_ready":
+                                initial_stale_check_done = True
                             if server_state == "logged_in":
+                                consecutive_server_logged_in += 1
                                 dom_info = browser._eval_json(
                                     client,
                                     """(() => {
@@ -2522,20 +2736,93 @@ class DouyinFavoritesPlugin:
                                 )
                                 parsed = json.loads(dom_info) if isinstance(dom_info, str) else {}
                                 h1_raw = str(parsed.get("h1") or "").strip()
-                                if not parsed.get("hasLoginModal") and h1_raw != "未登录":
+                                dom_ready = not parsed.get("hasLoginModal") and h1_raw != "未登录"
+                                # Trust authoritative server verification immediately once DOM settles,
+                                # or after 2 consecutive server confirmations if a lingering modal/tab
+                                # has not yet refreshed.
+                                if dom_ready or consecutive_server_logged_in >= 2:
                                     logged_in = True
                                     nickname = server_nick or _clean_account_nickname(h1_raw)
-                                    # Allow session/ticket cookies & storage to flush cleanly before closing.
-                                    time.sleep(2.0)
+                                    LOGGER.info(
+                                        "favorites_login_detected dom_ready=%s nick_present=%s",
+                                        dom_ready,
+                                        bool(nickname),
+                                    )
                                     break
-                    except Exception:
-                        pass
+                            else:
+                                consecutive_server_logged_in = 0
+                        else:
+                            consecutive_server_logged_in = 0
+                    except Exception as exc:  # noqa: BLE001
+                        LOGGER.debug("favorites_login_poll_error detail=%s", str(exc)[:160])
                     finally:
                         try:
                             client.close()
                         except Exception:
                             pass
                     time.sleep(LOGIN_POLL_INTERVAL_SECONDS)
+
+                if logged_in and not self._shutdown_event.is_set():
+                    hold_seconds = max(0.0, float(LOGIN_POST_SUCCESS_HOLD_SECONDS))
+                    with self._lock:
+                        self._login_detected = True
+                        if hold_seconds > 0:
+                            self._status_message = (
+                                f"已检测到抖音登录成功！建议先在登录窗口开启「保存登录信息」，"
+                                f"完成后可手动关闭窗口（约 {int(round(hold_seconds))} 秒后自动关闭）。"
+                            )
+                    if hold_seconds > 0:
+                        hold_deadline = time.monotonic() + hold_seconds
+                        hold_missing_rounds = 0
+                        poll_step = min(1.0, max(0.01, float(LOGIN_POLL_INTERVAL_SECONDS)))
+                        while (
+                            time.monotonic() < hold_deadline
+                            and not self._shutdown_event.is_set()
+                            and not self._login_finish_event.is_set()
+                        ):
+                            if not browser.is_running():
+                                break
+                            remaining = max(1, int(math.ceil(hold_deadline - time.monotonic())))
+                            with self._lock:
+                                self._status_message = (
+                                    f"已检测到抖音登录成功！建议先在登录窗口开启「保存登录信息」，"
+                                    f"完成后可手动关闭窗口（约 {remaining} 秒后自动关闭）。"
+                                )
+                            finish_clicked = False
+                            try:
+                                hold_client = browser.connect_existing_page()
+                            except Exception:
+                                hold_missing_rounds += 1
+                                # User closed the login window manually on macOS (0 open pages).
+                                if hold_missing_rounds >= 2:
+                                    break
+                            else:
+                                hold_missing_rounds = 0
+                                try:
+                                    finish_clicked = bool(
+                                        browser._eval_json(
+                                            hold_client,
+                                            DouyinSilentBrowser._login_hold_banner_js(remaining),
+                                            timeout=4,
+                                        )
+                                    )
+                                except Exception:
+                                    pass
+                                finally:
+                                    try:
+                                        hold_client.close()
+                                    except Exception:
+                                        pass
+                            if finish_clicked:
+                                break
+                            wait_slice = min(poll_step, max(0.01, hold_deadline - time.monotonic()))
+                            if self._login_finish_event.wait(timeout=wait_slice):
+                                break
+                    else:
+                        # Short settle when hold_seconds is explicitly 0 (e.g. unit tests).
+                        time.sleep(0.01)
+
+                LOGGER.info("favorites_login_closing_browser logged_in=%s", logged_in)
                 browser.close()
                 time.sleep(0.5)
                 if logged_in:
@@ -2577,12 +2864,19 @@ class DouyinFavoritesPlugin:
                 with self._lock:
                     self._login_browser = None
                     self._login_in_progress = False
+                    self._login_detected = False
+                    self._login_finish_event.clear()
 
     def _verify_login_silently(self) -> bool:
         browser = self._browser_factory(self.store.profile_dir, headless=True)
         try:
             browser.start()
             result = browser.fetch_folders_and_profile(stop_event=self._shutdown_event)
+            LOGGER.info(
+                "favorites_silent_verify logged_in=%s folders=%s",
+                bool(result.get("logged_in")),
+                len(result.get("folders") or []),
+            )
             if result.get("logged_in"):
                 self.store.update_state(
                     {
@@ -2602,8 +2896,8 @@ class DouyinFavoritesPlugin:
                 }
             )
             return False
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("favorites_silent_verify_failed detail=%s", str(exc)[:200])
         finally:
             browser.close()
         return False
@@ -2611,6 +2905,10 @@ class DouyinFavoritesPlugin:
     def cancel_login(self) -> dict[str, Any]:
         with self._lock:
             browser = self._login_browser
+            login_detected = self._login_detected
+        self._login_finish_event.set()
+        if login_detected:
+            return {"ok": True, "message": "正在保存登录态并关闭登录窗口…"}
         if browser is not None:
             browser.close()
         return {"ok": True, "message": "已关闭登录窗口。"}
