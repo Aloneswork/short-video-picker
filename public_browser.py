@@ -1134,9 +1134,31 @@ def enrich_previews_and_duplicates(items: list[MediaItem], debug: list[str]) -> 
 
     # Public DOM nodes can expose a second playback URL for the same MP4.
     # Keep the first (embedded-detail URLs are added first) and remove the
-    # near-identical later rendition from the user-facing result.
+    # near-identical later rendition from the user-facing result, UNLESS both
+    # videos clearly carry distinct stream/file identifiers (e.g. two Live
+    # photos sharing the same static cover frame).
+    def _video_stream_key(url: str) -> str:
+        parsed = urlparse(str(url or ""))
+        query = parse_qs(parsed.query)
+        for param in ("video_id", "vid", "item_id", "uri"):
+            values = query.get(param)
+            if values and values[0].strip():
+                return f"{param}:{values[0].strip()}"
+        segments = [seg for seg in parsed.path.split("/") if seg]
+        if segments:
+            tail = segments[-1]
+            if len(tail) >= 12 and not tail.lower().startswith(("play", "video", "index")):
+                return f"path:{tail}"
+        return ""
+
     for position, video_index in enumerate(video_indexes):
+        key_a = _video_stream_key(items[video_index].media_url)
         for other_index in video_indexes[:position]:
+            if other_index in remove_indexes:
+                continue
+            key_b = _video_stream_key(items[other_index].media_url)
+            if key_a and key_b and key_a != key_b:
+                continue
             if _hash_distance(hashes[video_index], hashes[other_index]) <= 8:
                 remove_indexes.add(video_index)
                 break

@@ -439,10 +439,15 @@ def compute_incremental_additions(
                 merged_watermarks.append(candidate_id)
             if len(merged_watermarks) >= WATERMARK_LIMIT:
                 break
-    else:
-        merged_watermarks = list(watermark_ids)[:WATERMARK_LIMIT]
+        return new_items, True, merged_watermarks
 
-    return new_items, anchor_hit, merged_watermarks
+    # Safety circuit breaker: when a baseline/watermark was configured but NONE
+    # of them appeared in this scan (e.g. baseline deleted, folder switched or
+    # partial load), NEVER treat the entire historical folder as new additions.
+    if stop_set:
+        return [], False, list(watermark_ids)[:WATERMARK_LIMIT]
+
+    return new_items, False, list(watermark_ids)[:WATERMARK_LIMIT]
 
 
 def _default_state() -> dict[str, Any]:
@@ -669,6 +674,31 @@ class FavoritesPluginStore:
                 self.update_state({"seen_aweme_ids": seen[-SEEN_IDS_LIMIT:]})
                 self.sync_links_file()
         return added
+
+    def queue_counts(self) -> tuple[int, int, int, int]:
+        """Return (pending_count, preparsed_count, total_queue_count, unfavorite_count) without JSON parsing."""
+        with self._lock:
+            conn = self._conn()
+            try:
+                rows = conn.execute(
+                    "SELECT status, COUNT(*) AS cnt FROM favorite_queue GROUP BY status"
+                ).fetchall()
+                unfav_row = conn.execute("SELECT COUNT(*) AS cnt FROM unfavorite_queue").fetchone()
+            finally:
+                conn.close()
+        pending = 0
+        preparsed = 0
+        total = 0
+        for row in rows:
+            status = str(row["status"])
+            cnt = int(row["cnt"] or 0)
+            total += cnt
+            if status in {"pending", "failed", "preparsing"}:
+                pending += cnt
+            elif status == "preparsed":
+                preparsed += cnt
+        unfav_count = int(unfav_row["cnt"] or 0) if unfav_row is not None else 0
+        return pending, preparsed, total, unfav_count
 
     def list_queue(self, include_payload: bool = False) -> list[dict[str, Any]]:
         with self._lock:
@@ -2495,12 +2525,19 @@ class DouyinFavoritesPlugin:
 
     # ── State & Config ───────────────────────────────────────────────────
 
-    def get_state(self) -> dict[str, Any]:
+    def get_state(self, *, include_queues: bool = True) -> dict[str, Any]:
         state = self.store.load_state()
-        queue = self.store.list_queue(include_payload=False)
-        unfavorite_queue = self.store.list_unfavorite_queue()
-        pending_count = sum(1 for item in queue if item["status"] in {"pending", "failed", "preparsing"})
-        preparsed_count = sum(1 for item in queue if item["status"] == "preparsed")
+        if include_queues:
+            queue = self.store.list_queue(include_payload=False)
+            unfavorite_queue = self.store.list_unfavorite_queue()
+            pending_count = sum(1 for item in queue if item["status"] in {"pending", "failed", "preparsing"})
+            preparsed_count = sum(1 for item in queue if item["status"] == "preparsed")
+            total_queue_count = len(queue)
+            unfavorite_count = len(unfavorite_queue)
+        else:
+            queue = []
+            unfavorite_queue = []
+            pending_count, preparsed_count, total_queue_count, unfavorite_count = self.store.queue_counts()
         with self._lock:
             checking = self._checking
             login_in_progress = self._login_in_progress
@@ -2570,10 +2607,11 @@ class DouyinFavoritesPlugin:
             "status_message": status_message,
             "pending_count": pending_count,
             "preparsed_count": preparsed_count,
-            "total_queue_count": len(queue),
+            "total_queue_count": total_queue_count,
             "queue": queue,
-            "unfavorite_count": len(unfavorite_queue),
+            "unfavorite_count": unfavorite_count,
             "unfavorite_queue": unfavorite_queue,
+            "queues_included": include_queues,
             "links_file": str(self.store.links_file_path),
             "storage_dir": str(self.store.root),
         }
@@ -2914,19 +2952,31 @@ class DouyinFavoritesPlugin:
         return {"ok": True, "message": "已关闭登录窗口。"}
 
     def logout(self) -> dict[str, Any]:
-        """Close any active plugin browser and wipe the plugin's isolated login profile."""
+        """Close active browsers, wipe isolated login profile, and clear all scan/unfavorite queues."""
         self.cancel_login()
+        self.stop_unfavorite()
         with self._browser_lock:
             with self._lock:
                 active = self._active_browser
             if active is not None:
                 active.close()
             self.store.clear_browser_profile()
+            self.store.delete_by_aweme_ids(None)
+            self.store.delete_unfavorite_items(None)
             self.store.update_state(
                 {
                     "logged_in": False,
                     "account_name": "",
+                    "selected_folder_id": "",
+                    "selected_folder_name": "",
+                    "baseline_aweme_id": "",
+                    "baseline_title": "",
+                    "watermark_ids": [],
+                    "seen_aweme_ids": [],
+                    "ignored_unfavorite_ids": [],
                     "folders_cache": [],
+                    "last_check_at": "",
+                    "last_new_count": 0,
                     "last_error": "",
                 }
             )
@@ -3210,6 +3260,28 @@ class DouyinFavoritesPlugin:
                 seen_ids,
             )
 
+            if not anchor_hit:
+                # Circuit breaker: baseline and all fallback watermarks were absent
+                # from this scan. Refuse to enqueue historical items or schedule
+                # unfavorite until the user re-confirms the baseline.
+                warning_msg = (
+                    "本次扫描未找到设定的基点视频或备用记录，已暂停本轮入队与取消收藏以保护历史收藏，请重新确认基点。"
+                )
+                LOGGER.warning(
+                    "favorites_anchor_missed folder=%s baseline=%s scanned=%s",
+                    folder_id,
+                    baseline_id,
+                    len(scanned_videos),
+                )
+                self.store.update_state(
+                    {
+                        "last_check_at": _now_iso(),
+                        "last_new_count": 0,
+                        "last_error": warning_msg,
+                    }
+                )
+                return {"new_count": 0, "anchor_missed": True, "message": warning_msg}
+
             added = self.store.add_discovered_videos(
                 new_videos,
                 folder_id=folder_id,
@@ -3425,11 +3497,19 @@ class DouyinFavoritesPlugin:
 
     def consume_preparsed(self, aweme_ids: list[str] | None = None) -> dict[str, Any]:
         """Load pre-parsed results into the main workspace and remove them from the queue."""
-        results, _consumed_meta = self.store.consume_preparsed(aweme_ids)
+        results, consumed_meta = self.store.consume_preparsed(aweme_ids)
         if not results:
             return {"ok": False, "results": [], "message": "暂无可打开的预解析结果。", "state": self.get_state()}
         if self._resolve_preview_urls is not None:
             results = self._resolve_preview_urls(results)
+        consumed_ids = [str(meta.get("aweme_id") or "").strip() for meta in consumed_meta if meta.get("aweme_id")]
+        if consumed_ids:
+            state = self.store.load_state()
+            if state.get("logged_in") and not self._login_in_progress:
+                try:
+                    self.start_unfavorite(consumed_ids)
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.warning("favorites_preparse_unfavorite_failed detail=%s", str(exc)[:160])
         return {
             "ok": True,
             "results": results,
@@ -3438,9 +3518,18 @@ class DouyinFavoritesPlugin:
             "state": self.get_state(),
         }
 
-    def mark_links_parsed(self, links: list[str]) -> int:
-        """Called after main-UI parsing succeeds: delete original share links from local queue."""
+    def mark_links_parsed(self, links: list[str], *, trigger_unfavorite: bool = True) -> int:
+        """Called after main-UI parsing succeeds: delete succeeded share links and auto-unfavorite them."""
         matched = self.store.pop_parsed_links(links)
+        if matched and trigger_unfavorite:
+            matched_ids = [str(item.get("aweme_id") or "").strip() for item in matched if item.get("aweme_id")]
+            if matched_ids:
+                state = self.store.load_state()
+                if state.get("logged_in") and not self._login_in_progress:
+                    try:
+                        self.start_unfavorite(matched_ids)
+                    except Exception as exc:  # noqa: BLE001
+                        LOGGER.warning("favorites_post_parse_unfavorite_failed detail=%s", str(exc)[:160])
         return len(matched)
 
     def start_unfavorite(self, aweme_ids: list[str] | None = None) -> dict[str, Any]:

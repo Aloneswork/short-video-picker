@@ -159,13 +159,18 @@ class CoreTests(unittest.TestCase):
         self.assertIn('id="open-folder"', bundle)
         self.assertIn('id="profile-mode"', bundle)
         self.assertIn('id="profile-disclosure"', bundle)
-        self.assertIn("start_parse($('links').value, profileMode)", bundle)
+        self.assertIn("startParseText($('links').value, $('profile-mode').checked)", bundle)
+        self.assertIn("api().start_parse(rawText, profileMode)", bundle)
+        self.assertIn('id="download-visible"', bundle)
+        self.assertIn("isCompactSingleSource", bundle)
+        self.assertIn("mergeProfileRetryResult", bundle)
+        self.assertIn("stepMediaPreview", bundle)
         self.assertIn("api().parse_status(jobId)", bundle)
         self.assertIn("saved || existing ? ''", bundle)
         self.assertNotIn("doneText = saved ? '已存' : '保存'", bundle)
         self.assertNotIn(">已存<", bundle)
         self.assertIn("async function retryOne(button)", bundle)
-        self.assertIn("state.results[group] = preserveItemState(retryResult(previous, status), previous)", bundle)
+        self.assertIn("state.results[group] = preserveItemState(rawNext, previous)", bundle)
         self.assertIn("oldSection.replaceWith(buildSourceSection(state.results[group], group))", bundle)
         self.assertIn("window.scrollTo(0, scrollTop)", bundle)
         self.assertIn("retryOne(retry)", bundle)
@@ -200,7 +205,8 @@ class CoreTests(unittest.TestCase):
         self.assertIn('class="preview-button"', bundle)
         self.assertIn('id="media-preview" role="dialog" aria-modal="true"', bundle)
         self.assertIn("if (preview) {", bundle)
-        self.assertIn("media.addEventListener('click', closeMediaPreview)", bundle)
+        self.assertIn("if (media.paused) media.play().catch(() => {});", bundle)
+        self.assertIn("else media.pause();", bundle)
         self.assertIn("if (video) { video.pause(); video.removeAttribute('src'); video.load(); }", bundle)
         self.assertIn("event.target === $('media-preview')", bundle)
         self.assertIn("event.target.closest('button,input,select')", bundle)
@@ -2225,6 +2231,175 @@ class PlatformSupportTests(unittest.TestCase):
             enrich_previews_and_duplicates([item], [])
         ff_mock.assert_called_once_with(item.media_url)
         self.assertEqual(item.preview_url, "preview-cache://firstframe.jpg")
+
+    def test_long_filename_truncation_preserves_index_and_prevents_concurrent_overwrite(self):
+        from core import safe_download_filename
+
+        long_title = "这是一个非常非常非常非常非常非常非常非常非常非常非常非常非常非常非常长的视频标题内容"
+        item1 = MediaItem(
+            source_url="https://www.douyin.com/video/7663078622605666481",
+            page_url="https://www.douyin.com/video/7663078622605666481",
+            media_url="https://v3.douyinvod.com/stream-a.mp4",
+            kind="video",
+            suggested_name=f"{long_title}_7663078622605666481_01.mp4",
+        )
+        item2 = MediaItem(
+            source_url="https://www.douyin.com/video/7663078622605666481",
+            page_url="https://www.douyin.com/video/7663078622605666481",
+            media_url="https://v3.douyinvod.com/stream-b.mp4",
+            kind="video",
+            suggested_name=f"{long_title}_7663078622605666481_02.mp4",
+        )
+        name1 = safe_download_filename(item1)
+        name2 = safe_download_filename(item2)
+        self.assertNotEqual(name1, name2)
+        self.assertTrue(name1.endswith("_01.mp4"))
+        self.assertTrue(name2.endswith("_02.mp4"))
+
+        # Even without an item_id, long sibling names still preserve trailing _01/_02.
+        no_id_1 = MediaItem("s", "p", "https://cdn.example.com/a.mp4", "video", suggested_name=f"{long_title}_01.mp4")
+        no_id_2 = MediaItem("s", "p", "https://cdn.example.com/b.mp4", "video", suggested_name=f"{long_title}_02.mp4")
+        self.assertNotEqual(safe_download_filename(no_id_1), safe_download_filename(no_id_2))
+
+    def test_video_resume_rejects_bad_content_range_and_html_error_pages(self):
+        # 1. Mismatched Content-Range start must discard corrupt partial and restart from 0.
+        calls = []
+
+        class _RangeMismatchResp:
+            status = 206
+            headers = {"Content-Range": "bytes 2-11/12", "Content-Type": "video/mp4"}
+
+            def __enter__(self): return self
+            def __exit__(self, *_a): return False
+            def read(self, _n=-1):
+                if getattr(self, "done", False): return b""
+                self.done = True
+                return b"2345678901"
+
+        class _FullResp:
+            status = 200
+            headers = {"Content-Length": "12", "Content-Type": "video/mp4"}
+
+            def __enter__(self): return self
+            def __exit__(self, *_a): return False
+            def read(self, _n=-1):
+                if getattr(self, "done", False): return b""
+                self.done = True
+                return b"0123456789ab"
+
+        def _fake_urlopen(req, timeout=45):
+            calls.append(req.get_header("Range"))
+            return _RangeMismatchResp() if len(calls) == 1 else _FullResp()
+
+        url = "https://cdn.example.com/bad-range.mp4"
+        resume_key = hashlib.sha256(url.encode()).hexdigest()[:20]
+        with tempfile.TemporaryDirectory() as folder:
+            partial = Path(folder) / f".short-video-picker-resume-{resume_key}.part"
+            partial.write_bytes(b"01234")
+            item = MediaItem("s", "p", url, "video", suggested_name="range_check.mp4")
+            with patch("core.urlopen", side_effect=_fake_urlopen):
+                res = download_item_with_details(item, folder)
+            self.assertEqual(calls, ["bytes=5-", None])
+            self.assertEqual(Path(res["path"]).read_bytes(), b"0123456789ab")
+
+        # 2. HTTP 200 HTML error page must NOT be saved as MP4.
+        class _HtmlResp:
+            status = 200
+            headers = {"Content-Type": "text/html; charset=utf-8"}
+
+            def __enter__(self): return self
+            def __exit__(self, *_a): return False
+            def read(self, _n=-1):
+                if getattr(self, "done", False): return b""
+                self.done = True
+                return b"<!DOCTYPE html><html><body>Access Denied</body></html>"
+
+        with tempfile.TemporaryDirectory() as folder:
+            item = MediaItem("s", "p", "https://cdn.example.com/err.mp4", "video", suggested_name="bad.mp4")
+            with patch("core.urlopen", return_value=_HtmlResp()):
+                with self.assertRaises(ValueError):
+                    download_item_with_details(item, folder)
+            self.assertFalse((Path(folder) / "bad.mp4").exists())
+
+    def test_video_visual_dedup_keeps_distinct_live_streams_with_identical_cover(self):
+        from public_browser import enrich_previews_and_duplicates
+
+        v1 = MediaItem("s", "p", "https://v3.douyinvod.com/play/?video_id=aaa111", "video", preview_url="https://p3.douyinpic.com/same.jpg")
+        v2 = MediaItem("s", "p", "https://v3.douyinvod.com/play/?video_id=bbb222", "video", preview_url="https://p3.douyinpic.com/same.jpg")
+        items = [v1, v2]
+        with patch("public_browser._image_preview_and_hash", return_value=("preview-cache://same.jpg", 0xABCD)):
+            enrich_previews_and_duplicates(items, [])
+        self.assertEqual(len(items), 2)
+
+    def test_profile_collector_skips_mixed_author_and_preserves_cover_url(self):
+        import time
+        import parser_assistant
+
+        responses = iter([
+            {
+                "author": {"name": "作者甲"},
+                "video": [
+                    {"video_url": "https://v.example.com/play?video_id=1", "desc": "视频1", "cover": "https://p.example.com/c1.jpg"},
+                ],
+            },
+            {
+                "author": {"name": "作者乙"},
+                "video": [
+                    {"video_url": "https://v.example.com/play?video_id=999", "desc": "串号视频"},
+                ],
+            },
+            {
+                "author": {"name": "作者甲"},
+                "video": [
+                    {"video_url": "https://v.example.com/play?video_id=1", "desc": "视频1"},
+                    {"video_url": "https://v.example.com/play?video_id=2", "desc": "视频2", "cover_url": "https://p.example.com/c2.jpg"},
+                ],
+            },
+        ])
+        with patch("parser_assistant._request_profile_endpoint", side_effect=lambda *a, **kw: next(responses)):
+            videos, author, _counts, errors = parser_assistant._collect_profile_media(
+                "https://api.example/video", "https://www.douyin.com/user/test", "video", "video_url", 3, time.monotonic() + 30
+            )
+        self.assertEqual(author, "作者甲")
+        self.assertEqual(len(videos), 2)
+        self.assertTrue(any("不一致作者" in err for err in errors))
+        self.assertEqual(parser_assistant._extract_profile_cover(videos[0]), "https://p.example.com/c1.jpg")
+        self.assertEqual(parser_assistant._extract_profile_cover(videos[1]), "https://p.example.com/c2.jpg")
+        self.assertNotEqual(
+            parser_assistant._profile_media_key("https://v.example.com/play?id=1"),
+            parser_assistant._profile_media_key("https://v.example.com/play?id=2"),
+        )
+
+    def test_filtered_history_delete_only_removes_matching_records_and_tracks_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = PickerApi(
+                history_path=Path(tmp) / "history.sqlite3",
+                settings_path=Path(tmp) / "settings.json",
+                plugin_dir=Path(tmp) / "plugin",
+            )
+            try:
+                api._record_parse_history(
+                    [
+                        {"input_url": "https://v.douyin.com/a/", "title": "甲作品", "author": "作者甲", "items": [{"media_url": "https://cdn/a.mp4"}]},
+                        {"input_url": "https://v.douyin.com/b/", "title": "乙部分作品", "author": "作者乙", "error": "部分失败", "items": [{"media_url": "https://cdn/b.mp4"}]},
+                        {"input_url": "https://v.douyin.com/c/", "title": "丙作品", "author": "作者丙", "items": []},
+                    ]
+                )
+                all_hist = api.get_parse_history()
+                statuses = {r["title"]: r["result_status"] for r in all_hist["records"]}
+                self.assertEqual(statuses["甲作品"], "success")
+                self.assertEqual(statuses["乙部分作品"], "partial")
+                self.assertEqual(statuses["丙作品"], "failed")
+
+                # Filtered delete removes only 作者甲, preserving the other 2 records.
+                del_res = api.delete_parse_history(None, query="作者甲", result_filter="all")
+                self.assertTrue(del_res["ok"])
+                self.assertEqual(del_res["deleted"], 1)
+                remaining = api.get_parse_history()
+                self.assertEqual(remaining["total"], 2)
+                self.assertNotIn("甲作品", [r["title"] for r in remaining["records"]])
+            finally:
+                api.close()
 
 if __name__ == "__main__":
     unittest.main()

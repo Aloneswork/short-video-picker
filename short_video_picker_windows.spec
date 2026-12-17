@@ -60,6 +60,7 @@ HIDDEN_IMPORTS = [
     "typing_extensions",
     "websocket",
     "plugins.douyin_favorites",
+    "tray_support",
     "PIL",
     "PIL.Image",
     "PIL.AvifImagePlugin",

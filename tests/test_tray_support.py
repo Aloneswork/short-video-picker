@@ -1,0 +1,258 @@
+"""Unit tests for cross-platform background mode & tray/menu-bar controller."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import unittest
+from unittest.mock import MagicMock, patch
+
+import desktop
+from platform_support import IS_MACOS
+from tray_support import BackgroundTrayController, _MacOSTrayBackend
+
+
+class _FakeTrayBackend:
+    def __init__(self, *, install_ok: bool = True, confirm_result: bool = True) -> None:
+        self.install_ok = install_ok
+        self.confirm_result = confirm_result
+        self.installed = False
+        self.hide_calls = 0
+        self.show_calls = 0
+        self.cleanup_calls = 0
+        self.wake_calls = 0
+        self.badges: list[tuple[str, bool]] = []
+        self.confirm_calls: list[tuple[str, str, str]] = []
+
+    def install(self) -> bool:
+        self.installed = self.install_ok
+        return self.install_ok
+
+    def apply_hide_to_background(self) -> None:
+        self.hide_calls += 1
+
+    def apply_show_window(self) -> None:
+        self.show_calls += 1
+
+    def set_badge(self, label: str, *, only_when_inactive: bool = False) -> None:
+        self.badges.append((label, only_when_inactive))
+
+    def confirm_quit_dialog(self, message: str, quit_label: str, cancel_label: str) -> bool:
+        self.confirm_calls.append((message, quit_label, cancel_label))
+        return self.confirm_result
+
+    def wake_event_loop(self) -> None:
+        self.wake_calls += 1
+
+    def cleanup(self) -> None:
+        self.cleanup_calls += 1
+        self.installed = False
+
+
+class BackgroundTrayTests(unittest.TestCase):
+    def _make_controller(
+        self,
+        *,
+        install_ok: bool = True,
+        confirm_result: bool = True,
+        has_results: bool = False,
+        plugin_state: dict | None = None,
+        terminating: bool = False,
+    ):
+        window = MagicMock(confirm_close=False)
+        api = MagicMock()
+        api.has_results.return_value = has_results
+        api.has_active_tasks.return_value = False
+        api.plugin_get_state.return_value = plugin_state or {"enabled": False}
+        backend = _FakeTrayBackend(install_ok=install_ok, confirm_result=confirm_result)
+        prepare_close = MagicMock(side_effect=lambda w, a: setattr(w, "confirm_close", a.has_results()))
+        controller = BackgroundTrayController(
+            window=window,
+            api=api,
+            icon_path=Path("/tmp/fake-icon.png"),
+            prepare_close=prepare_close,
+            backend=backend,
+            termination_checker=lambda: terminating,
+        )
+        return controller, backend, window, api, prepare_close
+
+    def test_close_button_hides_to_background_and_cancels_close(self):
+        ctrl, backend, window, _api, prepare_close = self._make_controller()
+        self.assertTrue(ctrl.install())
+        self.assertTrue(ctrl.enabled)
+
+        # Pressing window X hides to background and returns False (cancel close).
+        result = ctrl.handle_window_closing()
+        self.assertIs(result, False)
+        self.assertTrue(ctrl.is_in_background)
+        self.assertEqual(backend.hide_calls, 1)
+        prepare_close.assert_not_called()
+
+        # Restoring from top-right / tray icon brings window back and clears badge.
+        ctrl.show_window()
+        self.assertFalse(ctrl.is_in_background)
+        self.assertEqual(backend.show_calls, 1)
+        self.assertEqual(backend.badges[-1], ("", False))
+
+    def test_degrades_to_normal_close_when_tray_unavailable(self):
+        ctrl, backend, window, _api, prepare_close = self._make_controller(
+            install_ok=False,
+            has_results=True,
+        )
+        self.assertFalse(ctrl.install())
+        self.assertFalse(ctrl.enabled)
+
+        result = ctrl.handle_window_closing()
+        self.assertIsNone(result)
+        self.assertEqual(backend.hide_calls, 0)
+        prepare_close.assert_called_once()
+        self.assertTrue(window.confirm_close)
+
+    def test_system_or_cmd_q_termination_allows_normal_close(self):
+        ctrl, backend, window, _api, prepare_close = self._make_controller(
+            has_results=True,
+            terminating=True,
+        )
+        self.assertTrue(ctrl.install())
+
+        result = ctrl.handle_window_closing()
+        self.assertIsNone(result)
+        self.assertEqual(backend.hide_calls, 0)
+        prepare_close.assert_called_once()
+        self.assertTrue(window.confirm_close)
+
+    def test_request_quit_prompts_when_results_exist_and_aborts_on_cancel(self):
+        ctrl, backend, window, _api, _prepare_close = self._make_controller(
+            has_results=True,
+            confirm_result=False,
+        )
+        self.assertTrue(ctrl.install())
+        ctrl.hide_to_background()
+
+        ctrl.request_quit()
+        self.assertEqual(len(backend.confirm_calls), 1)
+        self.assertFalse(ctrl.allow_quit)
+        self.assertTrue(ctrl.is_in_background)
+        self.assertEqual(backend.cleanup_calls, 0)
+        window.destroy.assert_not_called()
+
+    def test_request_quit_cleans_up_and_prevents_duplicate_windows_confirm(self):
+        ctrl, backend, window, _api, prepare_close = self._make_controller(
+            has_results=True,
+            confirm_result=True,
+        )
+        self.assertTrue(ctrl.install())
+        ctrl.hide_to_background()
+
+        ctrl.request_quit()
+        self.assertEqual(len(backend.confirm_calls), 1)
+        self.assertTrue(ctrl.allow_quit)
+        self.assertFalse(window.confirm_close)
+        self.assertEqual(backend.cleanup_calls, 1)
+        self.assertEqual(backend.wake_calls, 1)
+        window.destroy.assert_called_once()
+
+        # Simulate Windows FormClosing firing during window.destroy(): must allow
+        # close without re-running _prepare_close (which would double-prompt).
+        self.assertIsNone(ctrl.handle_window_closing())
+        prepare_close.assert_not_called()
+        self.assertFalse(window.confirm_close)
+
+    def test_status_summary_reflects_plugin_and_background_state(self):
+        ctrl, _backend, _window, api, _prepare = self._make_controller(
+            plugin_state={"enabled": True, "logged_in": True, "selected_folder_id": "__all__", "pending_count": 2, "preparsed_count": 1}
+        )
+        self.assertEqual(ctrl.status_summary(), "收藏监控：有 3 条待处理")
+
+        api.plugin_get_state.return_value = {
+            "enabled": True,
+            "logged_in": True,
+            "selected_folder_id": "",
+            "monitor_phase": "needs_folder",
+            "monitor_label": "已开启 · 请选择要监控的收藏夹",
+            "pending_count": 0,
+            "preparsed_count": 0,
+        }
+        self.assertEqual(ctrl.status_summary(), "收藏监控：已开启 · 请选择要监控的收藏夹")
+
+        api.plugin_get_state.return_value = {
+            "enabled": True,
+            "logged_in": True,
+            "selected_folder_id": "__all__",
+            "pending_count": 0,
+            "preparsed_count": 0,
+        }
+        self.assertEqual(ctrl.status_summary(), "收藏监控：后台监控中")
+
+        api.plugin_get_state.return_value = {
+            "enabled": True,
+            "logged_in": True,
+            "selected_folder_id": "__all__",
+            "last_error": "登录态过期",
+            "pending_count": 0,
+            "preparsed_count": 0,
+        }
+        self.assertEqual(ctrl.status_summary(), "收藏监控：异常，请打开查看")
+
+        api.plugin_get_state.return_value = {"enabled": True, "logged_in": False, "pending_count": 0, "preparsed_count": 0}
+        self.assertEqual(ctrl.status_summary(), "收藏监控：待登录抖音")
+
+        api.plugin_get_state.return_value = {"enabled": False}
+        self.assertTrue(ctrl.install())
+        self.assertIn("运行中", ctrl.status_summary())
+        ctrl.hide_to_background()
+        self.assertIn("后台运行中", ctrl.status_summary())
+
+    def test_request_quit_prompts_when_active_tasks_running_even_without_results(self):
+        ctrl, backend, window, api, _prepare = self._make_controller(
+            has_results=False,
+            confirm_result=False,
+        )
+        api.has_active_tasks.return_value = True
+        self.assertTrue(ctrl.install())
+        ctrl.request_quit()
+        self.assertEqual(len(backend.confirm_calls), 1)
+        self.assertIn("进行中", backend.confirm_calls[0][0])
+        self.assertFalse(ctrl.allow_quit)
+        window.destroy.assert_not_called()
+
+    def test_schedule_dock_badge_propagates_to_main_tray(self):
+        ctrl, backend, _window, _api, _prepare = self._make_controller()
+        self.assertTrue(ctrl.install())
+        with patch.object(desktop, "_MAIN_TRAY", ctrl):
+            desktop._schedule_dock_badge("4", only_when_inactive=True)
+        self.assertIn(("4", True), backend.badges)
+
+    @unittest.skipUnless(IS_MACOS, "macOS AppKit status bar test")
+    def test_macos_status_bar_backend_installs_and_cleans_up(self):
+        import AppKit
+
+        AppKit.NSApplication.sharedApplication()
+        fake_window = MagicMock(native=None)
+        icon_path = Path(__file__).resolve().parents[1] / "assets" / "app-icon-macos.png"
+        backend = _MacOSTrayBackend(
+            window=fake_window,
+            icon_path=icon_path,
+            on_show=lambda: None,
+            on_hide=lambda: None,
+            on_quit=lambda: None,
+            status_provider=lambda: "收藏监控：后台监控中",
+        )
+        try:
+            self.assertTrue(backend.install())
+            self.assertIsNotNone(backend._status_item)
+            button = backend._status_item.button()
+            self.assertIsNotNone(button)
+            self.assertIsNotNone(button.image())
+            backend._refresh_menu_state()
+            self.assertEqual(backend._status_menu_item.title(), "收藏监控：后台监控中")
+            backend.set_badge("2")
+            self.assertEqual(button.title(), " 2")
+            backend.set_badge("")
+            self.assertEqual(button.title(), "")
+        finally:
+            backend.cleanup()
+        self.assertIsNone(backend._status_item)
+
+
+if __name__ == "__main__":
+    unittest.main()

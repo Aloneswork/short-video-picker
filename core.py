@@ -1043,6 +1043,57 @@ def _read_bounded(response: Any, max_bytes: int, cancel_event: threading.Event |
     return b"".join(chunks)
 
 
+class _RestartFullDownload(Exception):
+    """Internal signal to discard an incompatible partial file and retry from byte 0."""
+
+
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_NON_VIDEO_CONTENT_TYPES = (
+    "text/html",
+    "text/plain",
+    "application/json",
+    "application/xml",
+    "text/xml",
+    "application/xhtml+xml",
+)
+
+
+def _parse_content_range(headers: Any) -> tuple[int, int, int | None] | None:
+    if headers is None:
+        return None
+    raw = str(headers.get("Content-Range") or headers.get("content-range") or "").strip()
+    if not raw:
+        return None
+    match = _CONTENT_RANGE_RE.match(raw)
+    if not match:
+        return None
+    start = int(match.group(1))
+    end = int(match.group(2))
+    total = None if match.group(3) == "*" else int(match.group(3))
+    if end < start:
+        return None
+    return start, end, total
+
+
+def _validate_video_payload(path: str) -> None:
+    size = os.path.getsize(path)
+    if size <= 0:
+        raise ValueError("下载到的视频文件为空。")
+    with open(path, "rb") as handle:
+        head = handle.read(512)
+    stripped = head.lstrip()
+    lowered = stripped.lower()
+    if lowered.startswith((b"<!doctype", b"<html", b"<?xml", b"<head", b"<body", b"<script")):
+        raise ValueError("服务器返回了网页错误内容，未保存为视频文件。")
+    if stripped.startswith(b"{") and size < 64 * 1024:
+        try:
+            parsed = json.loads(Path(path).read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                raise ValueError("服务器返回了 JSON 接口错误，未保存为视频文件。")
+        except (UnicodeDecodeError, json.JSONDecodeError, OSError):
+            pass
+
+
 def _download_item_to_path(
     item: MediaItem,
     path: str,
@@ -1083,7 +1134,18 @@ def _download_item_to_path(
             if status_value is None and hasattr(response, "getcode"):
                 status_value = response.getcode()
             status = int(status_value or 200)
+            resp_headers = getattr(response, "headers", None)
+            if resp_headers is not None:
+                ctype = str(resp_headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype in _NON_VIDEO_CONTENT_TYPES:
+                    raise ValueError(f"服务器返回了非视频内容（{ctype}），请重新解析后重试。")
             append = bool(resume_from and status == 206)
+            expected_total: int | None = None
+            if append and resp_headers is not None:
+                parsed_range = _parse_content_range(resp_headers)
+                if parsed_range is None or parsed_range[0] != resume_from:
+                    raise _RestartFullDownload("断点续传响应范围与本地片段不匹配。")
+                expected_total = parsed_range[2]
             expected_length = _response_content_length(response)
             received = 0
             with open(partial_path, "ab" if append else "wb") as output:
@@ -1097,10 +1159,30 @@ def _download_item_to_path(
                     received += len(chunk)
             if expected_length is not None and received < expected_length:
                 raise OSError(f"视频下载中断（仅收到 {received}/{expected_length} 字节），可重试断点续传。")
+            if expected_total is not None:
+                actual_size = os.path.getsize(partial_path)
+                if actual_size != expected_total:
+                    raise OSError(
+                        f"视频续传长度校验失败（实际 {actual_size}/{expected_total} 字节），请重试。"
+                    )
+        try:
+            _validate_video_payload(partial_path)
+        except ValueError:
+            try:
+                os.unlink(partial_path)
+            except OSError:
+                pass
+            raise
 
     try:
         try:
             attempt_video_download(allow_resume=True)
+        except _RestartFullDownload:
+            try:
+                os.unlink(partial_path)
+            except OSError:
+                pass
+            attempt_video_download(allow_resume=False)
         except HTTPError as exc:
             if exc.code == 416 and os.path.exists(partial_path):
                 try:
@@ -1145,19 +1227,32 @@ def _collision_path(folder: str, filename: str, item: MediaItem, digest: str) ->
 
 
 def _safe_download_filename(item: MediaItem) -> str:
-    """Return a non-empty, path-safe filename with the canonical media suffix."""
+    """Return a non-empty, path-safe filename with the canonical media suffix.
+
+    Preserves trailing item indices (e.g. ``_01``, ``_02``) and Douyin item IDs
+    even when long titles are truncated so sibling resources in a multi-item
+    post never collapse onto the same filename.
+    """
     ext = ".mp4" if item.kind == "video" else ".jpg"
     candidate = os.path.basename(str(item.suggested_name or "").strip())
     raw_stem = os.path.splitext(candidate)[0]
-    stem = "" if candidate.lower() == ext else slugify(raw_stem)
+    index_match = re.search(r"(_\d{2,3})$", raw_stem)
+    index_suffix = index_match.group(1) if index_match else ""
+    base_raw = raw_stem[: index_match.start()] if index_match else raw_stem
     item_id = extract_douyin_item_id(f"{item.page_url} {item.source_url} {item.media_url}")
-    if item_id and item_id in raw_stem and item_id not in stem:
-        index_match = re.search(r"(_\d{2})$", raw_stem)
-        index_suffix = index_match.group(1) if index_match else ""
-        title_part = raw_stem.split(f"_{item_id}", 1)[0]
+    if candidate.lower() == ext:
+        stem = ""
+    elif item_id and item_id in base_raw:
+        title_part = base_raw.split(f"_{item_id}", 1)[0]
         max_title = max(12, 80 - len(item_id) - len(index_suffix) - 1)
-        title_part = slugify(title_part)[:max_title].rstrip("._")
-        stem = f"{title_part}_{item_id}{index_suffix}" if title_part else f"{item_id}{index_suffix}"
+        clean_title = slugify(title_part)[:max_title].rstrip("._")
+        stem = f"{clean_title}_{item_id}{index_suffix}" if clean_title else f"{item_id}{index_suffix}"
+    elif index_suffix:
+        max_base = max(12, 80 - len(index_suffix))
+        clean_base = slugify(base_raw)[:max_base].rstrip("._")
+        stem = f"{clean_base}{index_suffix}" if clean_base else index_suffix.lstrip("_")
+    else:
+        stem = slugify(raw_stem)
     if not stem:
         return suggest_name(
             item.title,
@@ -1168,6 +1263,9 @@ def _safe_download_filename(item: MediaItem) -> str:
     if stem.split(".", 1)[0].upper() in _WINDOWS_RESERVED_STEMS:
         stem = f"{stem}_media"
     return f"{stem}{ext}"
+
+
+safe_download_filename = _safe_download_filename
 
 
 def _save_image_as_jpeg(data: bytes, path: str, source_url: str) -> None:

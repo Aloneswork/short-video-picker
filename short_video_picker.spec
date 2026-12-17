@@ -54,6 +54,7 @@ HIDDEN_IMPORTS = [
     "typing_extensions",
     "websocket",
     "plugins.douyin_favorites",
+    "tray_support",
     "webview.platforms.cocoa",
     "PIL",
     "PIL.Image",

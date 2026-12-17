@@ -46,11 +46,13 @@ jobs:
           python -m py_compile \
             app.py app_config.py app_logging.py core.py desktop.py \
             parser_assistant.py platform_support.py preview_cache.py public_browser.py \
-            plugins/douyin_favorites.py
+            tray_support.py plugins/douyin_favorites.py
 
       - name: Check JavaScript syntax
         run: |
-          node --check assets/app-core.js assets/app.js assets/plugin.js
+          for f in assets/app-core.js assets/app.js assets/plugin.js; do
+            node --check "$f"
+          done
           node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs
 
       - name: Check release metadata and source cleanliness

@@ -20,8 +20,8 @@ from urllib.request import Request, urlopen
 # load the app-bundled dependencies rather than relying on the desktop shell.
 BASE_DIR = Path(__file__).resolve().parent
 VENDOR_DIR = BASE_DIR / "vendor"
-if VENDOR_DIR.exists():
-    sys.path.insert(0, str(VENDOR_DIR))
+if VENDOR_DIR.exists() and str(VENDOR_DIR) not in sys.path:
+    sys.path.append(str(VENDOR_DIR))
 
 from app_config import MAX_BATCH_LINKS
 from core import (
@@ -111,10 +111,30 @@ def serialise(result) -> dict[str, Any]:
 
 def _profile_media_key(url: str) -> str:
     parsed = urlparse(url)
-    video_id = parse_qs(parsed.query).get("video_id", [])
-    if video_id:
-        return f"video:{video_id[0]}"
-    return parsed.path
+    query = parse_qs(parsed.query)
+    for param in ("video_id", "vid", "item_id", "aweme_id", "uri"):
+        values = query.get(param)
+        if values and values[0].strip():
+            return f"{param}:{values[0].strip()}"
+    path = parsed.path or ""
+    # Generic endpoints (e.g. /play, /video) distinguish assets via query params.
+    if parsed.query and (not path or path.rstrip("/").split("/")[-1].lower() in {"play", "video", "download", "media"}):
+        return f"{path}?{parsed.query}"
+    return path or url
+
+
+def _extract_profile_cover(value: dict[str, Any]) -> str:
+    for key in ("cover", "cover_url", "origin_cover", "dynamic_cover", "poster", "thumb"):
+        candidate = value.get(key)
+        if isinstance(candidate, str) and urlparse(candidate.strip()).scheme == "https":
+            return candidate.strip()
+        if isinstance(candidate, dict):
+            url_list = candidate.get("url_list") or candidate.get("urlList")
+            if isinstance(url_list, list):
+                for entry in url_list:
+                    if isinstance(entry, str) and urlparse(entry.strip()).scheme == "https":
+                        return entry.strip()
+    return ""
 
 
 def _request_profile_endpoint(endpoint: str, source_url: str, timeout: float) -> dict[str, Any]:
@@ -158,8 +178,12 @@ def _collect_profile_media(
             values = payload.get(array_key) or []
             if not isinstance(values, list):
                 raise ValueError("资源列表格式无法识别")
+            round_author = str((payload.get("author") or {}).get("name") or "").strip()
+            if author and round_author and round_author != author:
+                errors.append(f"忽略不一致作者返回：{round_author}")
+                continue
             counts.append(len(values))
-            author = author or str((payload.get("author") or {}).get("name") or "").strip()
+            author = author or round_author
             before = len(collected)
             for value in values:
                 if not isinstance(value, dict):
@@ -194,6 +218,7 @@ def parse_third_party_profile(source_url: str) -> ParseResult:
     for index, value in enumerate(videos, start=1):
         media_url = str(value["video_url"])
         title = str(value.get("desc") or "").strip() or f"{author}的主页视频"
+        cover_url = _extract_profile_cover(value)
         items.append(
             MediaItem(
                 source_url,
@@ -203,6 +228,7 @@ def parse_third_party_profile(source_url: str) -> ParseResult:
                 title=title,
                 suggested_name=suggest_name(title, media_url, "video", index, source_url=source_url),
                 headers=headers,
+                preview_url=cover_url,
             )
         )
     for index, value in enumerate(images, start=1):

@@ -41,6 +41,7 @@ from platform_support import (
 )
 from preview_cache import PREVIEW_CACHE_SCHEME, PreviewServer
 from plugins.douyin_favorites import DouyinFavoritesPlugin
+from tray_support import BackgroundTrayController
 
 BASE_DIR = resource_dir()
 VENDOR_DIR = BASE_DIR / "vendor"
@@ -51,14 +52,15 @@ VENDOR_DIR = BASE_DIR / "vendor"
 # building the file:// URI. Symlinks elsewhere still work for plain reads.
 INDEX_URL = (BASE_DIR / "index.html").resolve().as_uri()
 ICON_PATH = (BASE_DIR / "assets" / ("AppIcon.ico" if IS_WINDOWS else "AppIcon.icns")).resolve()
+TRAY_ICON_PATH = (BASE_DIR / "assets" / ("AppIcon.ico" if IS_WINDOWS else "app-icon-macos.png")).resolve()
 # Downloads are network-bound, so a small pool overlaps their latency without
 # hammering the CDN. Same-name files are still serialised by a per-name lock so
 # two saves for one resource cannot both decide the target is missing.
 DOWNLOAD_WORKERS = 4
 FINISHED_JOBS_RETAIN = 12
 PARSE_IDLE_TIMEOUT_SECONDS = 150
-if VENDOR_DIR.exists():
-    sys.path.insert(0, str(VENDOR_DIR))
+if VENDOR_DIR.exists() and str(VENDOR_DIR) not in sys.path:
+    sys.path.append(str(VENDOR_DIR))
 
 import webview
 
@@ -69,6 +71,7 @@ from core import (
     download_item_with_details,
     extract_links,
     is_disallowed_remote_host,
+    safe_download_filename,
 )
 
 
@@ -81,6 +84,7 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 _MAIN_WINDOW: Any = None
 _MAIN_HWND: int = 0
+_MAIN_TRAY: BackgroundTrayController | None = None
 
 
 def _active_window() -> Any:
@@ -157,6 +161,8 @@ def _flash_taskbar() -> None:
 
 
 def _schedule_dock_badge(label: str, only_when_inactive: bool = False) -> None:
+    if _MAIN_TRAY is not None:
+        _MAIN_TRAY.set_badge(label, only_when_inactive=only_when_inactive)
     if IS_WINDOWS:
         if label:
             _flash_taskbar()
@@ -334,13 +340,28 @@ class PickerApi:
         with self._jobs_lock:
             return self._result_presence
 
-    def get_parse_history(self, query: str = "", result_filter: str = "all") -> dict[str, Any]:
-        """Return the newest local parse records, optionally filtered."""
-        normalized_filter = result_filter if result_filter in {"all", "success", "failed"} else "all"
+    def has_active_tasks(self) -> bool:
+        """Return True while any parse, download, scan, or unfavorite job is running."""
+        with self._jobs_lock:
+            active_parse = any(not job.get("done") for job in self._parse_jobs.values())
+            active_download = any(not job.get("done") for job in self._jobs.values())
+        if active_parse or active_download:
+            return True
+        try:
+            st = self._favorites_plugin.get_state(include_queues=False)
+            return bool(st.get("checking") or st.get("preparsing") or st.get("unfavoriting"))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _history_where_clause(query: str = "", result_filter: str = "all") -> tuple[str, list[str], str]:
+        normalized_filter = result_filter if result_filter in {"all", "success", "partial", "failed"} else "all"
         clauses: list[str] = []
         parameters: list[str] = []
         if normalized_filter == "success":
-            clauses.append("result_status = 'success'")
+            clauses.append("result_status IN ('success', 'partial')")
+        elif normalized_filter == "partial":
+            clauses.append("result_status = 'partial'")
         elif normalized_filter == "failed":
             clauses.append("result_status IN ('failed', 'cancelled')")
         normalized_query = str(query or "").strip()
@@ -357,6 +378,11 @@ class PickerApi:
             pattern = f"%{escaped}%"
             parameters.extend([pattern, pattern, pattern, pattern])
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where, parameters, normalized_filter
+
+    def get_parse_history(self, query: str = "", result_filter: str = "all") -> dict[str, Any]:
+        """Return the newest local parse records, optionally filtered."""
+        where, parameters, normalized_filter = self._history_where_clause(query, result_filter)
         try:
             connection = self._history_connection()
             try:
@@ -378,22 +404,34 @@ class PickerApi:
             "filter": normalized_filter,
         }
 
-    def delete_parse_history(self, record_id: int | None = None) -> dict[str, Any]:
-        """Delete one history record by ID, or clear all records when omitted."""
+    def delete_parse_history(
+        self,
+        record_id: int | None = None,
+        query: str = "",
+        result_filter: str = "all",
+    ) -> dict[str, Any]:
+        """Delete one history record by ID, filtered records, or clear all records."""
         try:
             connection = self._history_connection()
             try:
                 with connection:
-                    if record_id is None:
-                        cursor = connection.execute("DELETE FROM parse_history")
-                    else:
+                    if record_id is not None:
                         cursor = connection.execute("DELETE FROM parse_history WHERE id = ?", (int(record_id),))
-                deleted = max(0, int(cursor.rowcount or 0))
+                        deleted = max(0, int(cursor.rowcount or 0))
+                        message = "已删除该条解析记录。"
+                    else:
+                        where, parameters, _ = self._history_where_clause(query, result_filter)
+                        cursor = connection.execute(f"DELETE FROM parse_history{where}", parameters)
+                        deleted = max(0, int(cursor.rowcount or 0))
+                        message = (
+                            f"已删除当前筛选的 {deleted} 条解析记录。"
+                            if where
+                            else "已清空本地解析记录。"
+                        )
             finally:
                 connection.close()
         except (OSError, ValueError, sqlite3.Error) as exc:
             return {"ok": False, "message": f"无法删除解析记录：{exc}"}
-        message = "已清空本地解析记录。" if record_id is None else "已删除该条解析记录。"
         return {"ok": True, "deleted": deleted, "message": message}
 
     @staticmethod
@@ -402,17 +440,24 @@ class PickerApi:
             return f"'{value}"
         return value
 
-    def export_parse_history(self, file_format: str = "csv") -> dict[str, Any]:
+    def export_parse_history(
+        self,
+        file_format: str = "csv",
+        query: str = "",
+        result_filter: str = "all",
+    ) -> dict[str, Any]:
         normalized = str(file_format or "csv").lower()
         if normalized not in {"csv", "txt"}:
             return {"ok": False, "message": "只支持导出 CSV 或 TXT。"}
+        where, parameters, _ = self._history_where_clause(query, result_filter)
         try:
             connection = self._history_connection()
             try:
                 rows = connection.execute(
                     "SELECT parsed_at, input_url, source_url, title, author, result_status, "
                     "error_code, item_count, content_type, content_label "
-                    "FROM parse_history ORDER BY id DESC"
+                    f"FROM parse_history{where} ORDER BY id DESC",
+                    parameters,
                 ).fetchall()
             finally:
                 connection.close()
@@ -548,7 +593,7 @@ class PickerApi:
             items = result.get("items") if isinstance(result.get("items"), list) else []
             code = str(result.get("error_code") or "")
             if items:
-                result_status = "success"
+                result_status = "partial" if result.get("error") else "success"
             elif code == "PARSE-CANCELLED":
                 result_status = "cancelled"
             else:
@@ -1015,7 +1060,8 @@ class PickerApi:
             self._update_job(job_id, current=name)
             try:
                 item = MediaItem(**value)
-                with self._name_lock(folder, name):
+                target_filename = safe_download_filename(item)
+                with self._name_lock(folder, target_filename):
                     details = download_item_with_details(item, folder, cancel_event=cancel_event)
                 outcome = str(details["status"])
                 result = {"name": name, "media_url": media_url, **details}
@@ -1064,8 +1110,8 @@ class PickerApi:
 
     # ── Douyin Favorites Companion Plugin Bridge ────────────────────────
 
-    def plugin_get_state(self) -> dict[str, Any]:
-        return self._favorites_plugin.get_state()
+    def plugin_get_state(self, include_queues: bool = True) -> dict[str, Any]:
+        return self._favorites_plugin.get_state(include_queues=bool(include_queues))
 
     def plugin_set_enabled(self, enabled: bool) -> dict[str, Any]:
         return self._favorites_plugin.set_enabled(bool(enabled))
@@ -1227,7 +1273,7 @@ def _prepare_close(window: Any, api: PickerApi) -> None:
 
 
 def main() -> None:
-    global _MAIN_WINDOW
+    global _MAIN_WINDOW, _MAIN_TRAY
     preview_server = PreviewServer()
     preview_server.start()
     api = PickerApi(preview_server=preview_server)
@@ -1247,18 +1293,29 @@ def main() -> None:
         },
     )
     _MAIN_WINDOW = window
-    window.events.closing += lambda: _prepare_close(window, api)
+    tray = BackgroundTrayController(
+        window=window,
+        api=api,
+        icon_path=TRAY_ICON_PATH,
+        prepare_close=_prepare_close,
+    )
+    _MAIN_TRAY = tray
+    window.events.closing += tray.handle_window_closing
 
     def close_resources() -> None:
+        tray.cleanup()
         api.close()
 
     window.events.closed += close_resources
     debug_enabled = os.environ.get("SHORT_VIDEO_PICKER_WEBVIEW_DEBUG") == "1"
+
     def on_shown() -> None:
         _capture_main_hwnd()
+        tray.install()
         LOGGER.info("webview_event shown")
 
     window.events.shown += on_shown
+    window.events.restored += lambda: _schedule_dock_badge("")
     window.events.before_load += lambda: LOGGER.info("webview_event before_load")
     window.events.loaded += lambda: LOGGER.info("webview_event loaded")
     if debug_enabled:
@@ -1277,6 +1334,10 @@ def main() -> None:
     except BaseException:
         LOGGER.exception("desktop_fatal")
         raise
+    finally:
+        tray.cleanup()
+        api.close()
+        _MAIN_TRAY = None
 
 
 if __name__ == "__main__":

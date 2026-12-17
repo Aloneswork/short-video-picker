@@ -155,7 +155,7 @@
     clearBtn.disabled = queue.length === 0;
 
     if (!queue.length) {
-      list.innerHTML = '<div class="plugin-queue-empty">暂无新收藏；扫描到后会自动保存，移交解析后自动清除对应记录。</div>';
+      list.innerHTML = '<div class="plugin-queue-empty">暂无新收藏；扫描到后会自动保存，解析成功后自动清理对应记录。</div>';
       return;
     }
 
@@ -221,7 +221,7 @@
     clearBtn.disabled = count === 0 || running;
 
     if (!count) {
-      list.innerHTML = '<div class="plugin-queue-empty">暂无待取消项；移交解析后会自动在后台限速取消收藏，完成后自动清除。</div>';
+      list.innerHTML = '<div class="plugin-queue-empty">暂无待取消项；解析成功后会自动在后台限速取消对应收藏，完成后自动清除。</div>';
       return;
     }
 
@@ -252,6 +252,16 @@
 
   function renderState(st) {
     if (!st || !st.ok) return;
+    if (st.queues_included === false && pluginState) {
+      pluginState = {
+        ...st,
+        queue: pluginState.queue || [],
+        unfavorite_queue: pluginState.unfavorite_queue || [],
+      };
+      renderTopbarButton(pluginState);
+      schedulePoll();
+      return;
+    }
     pluginState = st;
     renderTopbarButton(st);
 
@@ -343,7 +353,8 @@
     const bridge = api();
     if (!bridge || !bridge.plugin_get_state) return;
     try {
-      const st = await bridge.plugin_get_state();
+      const includeQueues = options.includeQueues !== undefined ? Boolean(options.includeQueues) : isOpen();
+      const st = await bridge.plugin_get_state(includeQueues);
       if (st && st.ok) renderState(st);
     } catch (error) {
       if (!options.silent) notify(error.message || '无法读取收藏监控插件状态。');
@@ -601,19 +612,6 @@
       await loadPreparsedToWorkspace(null);
     });
 
-    async function handOverAndUnfavorite(awemeIds) {
-      const ids = (Array.isArray(awemeIds) ? awemeIds : []).map((id) => String(id || '').trim()).filter(Boolean);
-      if (!ids.length) return;
-      try {
-        const qRes = await api().plugin_delete_queue_items(ids);
-        if (qRes && qRes.state) renderState(qRes.state);
-      } catch {}
-      try {
-        const uRes = await api().plugin_start_unfavorite(ids);
-        if (uRes && uRes.state) renderState(uRes.state);
-      } catch {}
-    }
-
     $('plugin-parse-pending-btn').addEventListener('click', async () => {
       if (!pluginState) return;
       const pendingItems = (pluginState.queue || [])
@@ -625,16 +623,14 @@
       const maxBatch = Math.max(1, Number((workspace().maxBatchLinks && workspace().maxBatchLinks()) || 30));
       const batch = pendingItems.slice(0, maxBatch);
       const links = batch.map((item) => item.share_url);
-      const ids = batch.map((item) => String(item.aweme_id || '')).filter(Boolean);
       const remaining = Math.max(0, pendingItems.length - batch.length);
       closePopover();
       const started = await workspace().parseLinksDirectly(links);
       if (started) {
-        await handOverAndUnfavorite(ids);
         notify(
           remaining > 0
-            ? `已移交前 ${links.length} 条链接开始解析，并同步在后台取消对应收藏；剩余 ${remaining} 条待解析。`
-            : `已移交 ${links.length} 条链接开始解析，并同步在后台取消对应收藏。`,
+            ? `已移交前 ${links.length} 条链接开始解析，解析成功后将自动清理记录并在后台取消收藏；剩余 ${remaining} 条待解析。`
+            : `已移交 ${links.length} 条链接开始解析，解析成功后将自动清理记录并在后台取消对应收藏。`,
         );
       }
     });
@@ -672,8 +668,7 @@
           closePopover();
           const started = await workspace().parseLinksDirectly([target.share_url]);
           if (started) {
-            await handOverAndUnfavorite([target.aweme_id]);
-            notify('已移交该条链接开始解析，并同步在后台取消收藏。');
+            notify('已移交该条链接开始解析，解析成功后将自动清理记录并在后台取消收藏。');
           }
         }
         return;
@@ -775,6 +770,10 @@
   }
 
   async function loadPreparsedToWorkspace(awemeIds) {
+    if (workspace().isParseBusy && workspace().isParseBusy()) {
+      notify('主界面正在解析，请等待当前任务完成后再打开预解析结果。');
+      return;
+    }
     try {
       const res = await api().plugin_consume_preparsed(awemeIds);
       if (res.state) renderState(res.state);

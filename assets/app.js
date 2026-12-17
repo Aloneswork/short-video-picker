@@ -31,7 +31,10 @@ const api = () => window.pywebview && window.pywebview.api;
 let resultPresence = null;
 let historyLoadSequence = 0;
 let historySearchTimer = 0;
+let historyShownCount = 0;
+let historyTotalCount = 0;
 let previewTrigger = null;
+let previewCurrentRef = null;
 let hoverTimer = 0;
 let hoverCard = null;
 let hoverVideo = null;
@@ -134,18 +137,38 @@ function closeMediaPreview() {
   $('media-preview-content').replaceChildren();
   layer.hidden = true;
   document.body.classList.remove('preview-open');
+  previewCurrentRef = null;
   const trigger = previewTrigger;
   previewTrigger = null;
   if (trigger && trigger.isConnected) trigger.focus();
 }
 
-function openMediaPreview(item, trigger) {
+function stepMediaPreview(delta) {
+  if (!previewCurrentRef) return;
+  const visible = allItems().filter(visibleEntry);
+  if (visible.length <= 1) return;
+  const currentIdx = visible.findIndex(
+    (entry) => entry.group === previewCurrentRef.group && entry.index === previewCurrentRef.index,
+  );
+  if (currentIdx < 0) return;
+  const nextEntry = visible[(currentIdx + delta + visible.length) % visible.length];
+  if (!nextEntry) return;
+  openMediaPreview(nextEntry.item, previewTrigger, { group: nextEntry.group, index: nextEntry.index });
+}
+
+function openMediaPreview(item, trigger, ref = null) {
   stopHoverPreview();
   const image = item.kind === 'image';
   const src = image ? (item.preview_url || item.media_url) : item.media_url;
   if (!src) { toast('该内容没有可用的预览地址。'); return; }
+  const savedTrigger = trigger || previewTrigger;
   closeMediaPreview();
-  previewTrigger = trigger;
+  previewTrigger = savedTrigger;
+  if (ref) {
+    previewCurrentRef = ref;
+  } else if (savedTrigger && savedTrigger.dataset && savedTrigger.dataset.group !== undefined) {
+    previewCurrentRef = { group: Number(savedTrigger.dataset.group), index: Number(savedTrigger.dataset.item) };
+  }
   const media = document.createElement(image ? 'img' : 'video');
   media.className = 'media-preview-media';
   media.src = src;
@@ -156,7 +179,11 @@ function openMediaPreview(item, trigger) {
     media.autoplay = true;
     media.playsInline = true;
     media.preload = 'metadata';
-    media.addEventListener('click', closeMediaPreview);
+    media.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (media.paused) media.play().catch(() => {});
+      else media.pause();
+    });
   }
   $('media-preview-content').replaceChildren(media);
   $('media-preview').hidden = false;
@@ -168,19 +195,30 @@ function openMediaPreview(item, trigger) {
 /* ── 本地解析记录 ─────────────────────── */
 function renderParseHistory(records = [], total = 0) {
   const list = $('history-list');
+  historyShownCount = records.length;
+  historyTotalCount = total;
+  const hasFilter = Boolean($('history-search').value.trim() || state.historyFilter !== 'all');
   $('history-count').textContent = records.length === total ? `${total} 条` : `${records.length}/${total} 条`;
   const clearBtn = $('clear-history');
-  if (clearBtn) clearBtn.disabled = total === 0;
+  if (clearBtn) {
+    clearBtn.textContent = hasFilter ? `删除筛选 (${records.length})` : '清空';
+    clearBtn.disabled = hasFilter ? records.length === 0 : total === 0;
+  }
   if (!records.length) {
-    const hasQuery = $('history-search').value.trim() || state.historyFilter !== 'all';
-    list.innerHTML = `<div class="history-empty">${hasQuery ? '没有符合当前搜索或筛选条件的记录。' : '还没有解析记录。<br>完成一次解析后会自动保存在这里。'}</div>`;
+    list.innerHTML = `<div class="history-empty">${hasFilter ? '没有符合当前搜索或筛选条件的记录。' : '还没有解析记录。<br>完成一次解析后会自动保存在这里。'}</div>`;
     return;
   }
   list.innerHTML = records.map((record) => {
-    const status = record.result_status === 'success' ? 'success' : (record.result_status === 'cancelled' ? 'cancelled' : 'failed');
-    const statusLabel = status === 'success' ? '成功' : (status === 'cancelled' ? '已终止' : '失败');
+    const status = record.result_status === 'success'
+      ? 'success'
+      : (record.result_status === 'partial'
+        ? 'partial'
+        : (record.result_status === 'cancelled' ? 'cancelled' : 'failed'));
+    const statusLabel = status === 'success'
+      ? '成功'
+      : (status === 'partial' ? '部分成功' : (status === 'cancelled' ? '已终止' : '失败'));
     const author = record.author ? `作者：${escapeHtml(record.author)}` : '作者未返回';
-    const resourceText = status === 'success' ? `${record.item_count || 0} 个资源` : (record.content_label || '');
+    const resourceText = (status === 'success' || status === 'partial') ? `${record.item_count || 0} 个资源` : (record.content_label || '');
     const inputUrl = record.input_url || record.source_url || '';
     const fillBtn = inputUrl
       ? `<button class="history-mini-btn history-fill" type="button" data-fill-url="${escapeHtml(inputUrl)}" title="填入输入框">填入</button>`
@@ -331,14 +369,32 @@ function visibleEntry(entry) {
 
 function selectedValues() { return allItems().filter((e) => e.item.selected !== false).map((e) => e.item); }
 
+function visibleSelectedValues() {
+  return allItems().filter((e) => visibleEntry(e) && e.item.selected !== false).map((e) => e.item);
+}
+
 function updateCounter() {
   const total = allItems().length;
   const selected = selectedValues().length;
-  $('counter').innerHTML = `已选 <b>${selected}</b> 项`;
-  $('sel-count').innerHTML = total ? `共 ${total} 项 · 已选 <b>${selected}</b>` : '';
+  const visibleSelected = visibleSelectedValues().length;
+  const hiddenSelected = Math.max(0, selected - visibleSelected);
+  if (hiddenSelected > 0) {
+    $('counter').innerHTML = `已选 <b>${selected}</b> 项（可见 ${visibleSelected} · 隐藏 ${hiddenSelected}）`;
+    $('sel-count').innerHTML = total ? `共 ${total} 项 · 已选 <b>${selected}</b>（当前可见 ${visibleSelected}）` : '';
+  } else {
+    $('counter').innerHTML = `已选 <b>${selected}</b> 项`;
+    $('sel-count').innerHTML = total ? `共 ${total} 项 · 已选 <b>${selected}</b>` : '';
+  }
   const btn = $('download');
   btn.disabled = state.saveInProgress || selected === 0;
+  btn.textContent = hiddenSelected > 0 ? `保存全部已选 (${selected})` : '保存已选资源';
   btn.title = selected === 0 ? '请先勾选要保存的资源' : `保存已选的 ${selected} 项资源`;
+  const visBtn = $('download-visible');
+  if (visBtn) {
+    visBtn.hidden = hiddenSelected === 0 || visibleSelected === 0;
+    visBtn.disabled = state.saveInProgress || visibleSelected === 0;
+    visBtn.textContent = `仅存可见 (${visibleSelected})`;
+  }
   const cancelBtn = $('cancel-download');
   if (cancelBtn) cancelBtn.hidden = !state.saveInProgress;
 }
@@ -392,7 +448,7 @@ function sizeThumbnail(image) {
   card.classList.toggle('landscape', ratio > 1.15);
 }
 
-function mediaCard(item, group, index) {
+function mediaCard(item, group, index, opts = {}) {
   const image = item.kind === 'image';
   const preview = item.preview_url || (image ? item.media_url : '');
   // 双层缩略图：横图 8:5、竖图 3:4；底层模糊铺底，上层 contain 居中完整呈现。
@@ -418,18 +474,28 @@ function mediaCard(item, group, index) {
     ? `<select class="quality-select" data-group="${group}" data-item="${index}" aria-label="选择素材 ${index + 1} 清晰度">${options.map((option) => `<option value="${escapeHtml(option.url || '')}" ${option.url === item.media_url ? 'selected' : ''}>${escapeHtml(option.label || '清晰度')}</option>`).join('')}</select>`
     : '';
   const previewButton = `<button class="preview-button" type="button" data-group="${group}" data-item="${index}" aria-label="${image ? '放大预览图片' : '播放预览视频'}" title="${image ? '放大预览' : '播放预览'}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/><path d="M11 8v6M8 11h6"/></svg></button>`;
-  return `<article class="media ${selected ? 'checked' : ''}${stateClass}" data-group="${group}" data-item="${index}" data-kind="${escapeHtml(item.kind)}" tabindex="0" role="checkbox" aria-checked="${selected}" aria-label="素材 ${index + 1}">
-    ${badgeFor(item)}<span class="item-index">#${index + 1}</span>
+  const indexLabel = opts.compact ? `#${group + 1}` : `#${index + 1}`;
+  const captionTitle = opts.showCaption ? String(opts.title || item.title || '').trim() : '';
+  const captionMeta = opts.showCaption ? String(opts.meta || '').trim() : '';
+  const captionHtml = captionTitle
+    ? `<div class="card-caption"><div class="card-caption-title" title="${escapeHtml(captionTitle)}">${escapeHtml(captionTitle)}</div>${captionMeta ? `<div class="card-caption-meta">${escapeHtml(captionMeta)}</div>` : ''}</div>`
+    : '';
+  return `<article class="media ${selected ? 'checked' : ''}${stateClass}${captionHtml ? ' has-caption' : ''}" data-group="${group}" data-item="${index}" data-kind="${escapeHtml(item.kind)}" tabindex="0" role="checkbox" aria-checked="${selected}" aria-label="素材 ${index + 1}">
+    ${badgeFor(item)}<span class="item-index">${indexLabel}</span>
     <span class="check"><input class="resource-check" data-group="${group}" data-item="${index}" type="checkbox" ${selected ? 'checked' : ''} aria-label="选择素材 ${index + 1}"></span>
     <div class="${frameClass}">${thumbInner}<span class="selection-wash" aria-hidden="true"></span>${previewButton}${quality}<span class="save-state ${escapeHtml(status)}">${statusText}</span>${action}</div>
+    ${captionHtml}
   </article>`;
 }
 
 function mediaSection(result, group, kind, label) {
   const entries = result.items.map((item, index) => ({ item, index })).filter((e) => e.item.kind === kind);
   if (!entries.length) return '';
+  const isProfile = result.origin_type === 'profile';
   // 渲染全部卡片，交由 CSS 处理筛选隐藏；空态占位常驻，由 applyVisibility 切换。
-  const grid = entries.map((e) => mediaCard(e.item, group, e.index)).join('')
+  const grid = entries
+    .map((e) => mediaCard(e.item, group, e.index, { showCaption: isProfile, title: e.item.title || '' }))
+    .join('')
     + '<div class="grid-empty">当前筛选条件下无内容。</div>';
   return `<section class="media-section" data-kind="${kind}"><div class="media-section-head"><strong>${label}</strong><span>${entries.length} 项</span></div><div class="media-grid">${grid}</div></section>`;
 }
@@ -597,14 +663,57 @@ function buildSourceSection(result, group) {
   return section;
 }
 
+function isCompactSingleSource(result) {
+  return Boolean(
+    result
+    && result.origin_type !== 'profile'
+    && !result.error
+    && Array.isArray(result.items)
+    && result.items.length === 1,
+  );
+}
+
+function createCompactGridSection() {
+  const section = document.createElement('section');
+  section.className = 'source compact-source-group';
+  section.innerHTML = '<div class="media-section"><div class="media-grid compact-grid"><div class="grid-empty">当前筛选条件下无内容。</div></div></div>';
+  return section;
+}
+
+function appendCompactCard(section, result, group) {
+  const grid = section.querySelector('.compact-grid');
+  if (!grid) return;
+  const item = result.items[0];
+  const holder = document.createElement('div');
+  const title = result.title || item.title || `作品 ${group + 1}`;
+  const meta = result.author || '';
+  holder.innerHTML = mediaCard(item, group, 0, { compact: true, showCaption: true, title, meta });
+  const card = holder.firstElementChild;
+  const empty = grid.querySelector('.grid-empty');
+  if (card) {
+    if (empty) grid.insertBefore(card, empty);
+    else grid.appendChild(card);
+  }
+}
+
 function render() {
   stopHoverPreview();
   const results = $('results');
   results.innerHTML = '';
   $('workspace').hidden = false;
   updateSummary();
+  let compactSection = null;
   state.results.forEach((result, group) => {
-    results.appendChild(buildSourceSection(result, group));
+    if (isCompactSingleSource(result)) {
+      if (!compactSection) {
+        compactSection = createCompactGridSection();
+        results.appendChild(compactSection);
+      }
+      appendCompactCard(compactSection, result, group);
+    } else {
+      compactSection = null;
+      results.appendChild(buildSourceSection(result, group));
+    }
   });
   if (!state.results.length) results.innerHTML = '<div class="empty">没有发现可展示的资源。请检查链接后重试。</div>';
 
@@ -622,7 +731,16 @@ function appendSourceSections(fromIndex) {
   const emptyNode = results.querySelector('.empty');
   if (emptyNode) emptyNode.remove();
   for (let group = fromIndex; group < state.results.length; group += 1) {
-    results.appendChild(buildSourceSection(state.results[group], group));
+    const result = state.results[group];
+    if (isCompactSingleSource(result)) {
+      const last = results.lastElementChild;
+      const compactSection = (last && last.classList.contains('compact-source-group'))
+        ? last
+        : results.appendChild(createCompactGridSection());
+      appendCompactCard(compactSection, result, group);
+    } else {
+      results.appendChild(buildSourceSection(result, group));
+    }
   }
   updateSummary();
   applyVisibility();
@@ -698,6 +816,43 @@ function setRetryBusy(group, busy) {
   if (section) section.classList.toggle('is-retrying', busy);
 }
 
+function mergeProfileRetryResult(previous, incoming) {
+  const prevItems = Array.isArray(previous && previous.items) ? previous.items : [];
+  const nextItems = Array.isArray(incoming && incoming.items) ? incoming.items : [];
+  if (!prevItems.length) return { merged: incoming, addedCount: nextItems.length };
+  if (!nextItems.length) {
+    return {
+      merged: {
+        ...previous,
+        error: incoming.error || previous.error || '',
+        error_code: incoming.error_code || previous.error_code || '',
+        error_hint: incoming.error_hint || previous.error_hint || '',
+      },
+      addedCount: 0,
+    };
+  }
+  const seen = new Set(prevItems.map((it) => String(it.media_url || it.suggested_name || '')));
+  const appended = [];
+  nextItems.forEach((it) => {
+    const key = String(it.media_url || it.suggested_name || '');
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    appended.push(it);
+  });
+  return {
+    merged: {
+      ...previous,
+      title: incoming.title || previous.title,
+      author: incoming.author || previous.author,
+      error: incoming.error || previous.error || '',
+      error_code: incoming.error_code || previous.error_code || '',
+      error_hint: incoming.error_hint || previous.error_hint || '',
+      items: prevItems.concat(appended),
+    },
+    addedCount: appended.length,
+  };
+}
+
 async function retryOne(button) {
   const group = +button.dataset.group;
   const previous = state.results[group];
@@ -708,10 +863,11 @@ async function retryOne(button) {
   }
   const source = previous.page_url || previous.source_url;
   if (!source) { toast('该条记录没有可重新解析的原链接。'); return; }
+  const isProfile = previous.origin_type === 'profile';
   const viewGeneration = state.viewGeneration;
   setRetryBusy(group, true);
   try {
-    const job = await api().start_parse(source, previous.origin_type === 'profile');
+    const job = await api().start_parse(source, isProfile);
     if (!job.ok) throw new Error(job.message);
     let status;
     while (true) {
@@ -720,13 +876,29 @@ async function retryOne(button) {
       if (state.viewGeneration !== viewGeneration) return;
       if (status.done) break;
     }
-    state.results[group] = preserveItemState(retryResult(previous, status), previous);
+    const rawNext = retryResult(previous, status);
+    let addedProfileCount = null;
+    if (isProfile) {
+      const { merged, addedCount } = mergeProfileRetryResult(previous, rawNext);
+      addedProfileCount = addedCount;
+      state.results[group] = preserveItemState(merged, previous);
+    } else {
+      state.results[group] = preserveItemState(rawNext, previous);
+    }
     replaceSourceSection(group);
     if (!$('history-popover').hidden) setTimeout(loadParseHistory, 150);
     const current = state.results[group];
-    toast(current.items.length
-      ? `第 ${group + 1} 条重新解析成功，其他结果保持不变。`
-      : `[${current.error_code || 'PARSE-UNKNOWN'}] ${current.error || '重新解析仍未返回资源。'}`);
+    if (isProfile) {
+      toast(
+        addedProfileCount > 0
+          ? `主页补充解析完成：共 ${current.items.length} 个资源（本轮新增 ${addedProfileCount} 个）。`
+          : `主页补充解析完成：共 ${current.items.length} 个资源（本轮未发现更多新增）。`,
+      );
+    } else {
+      toast(current.items.length
+        ? `第 ${group + 1} 条重新解析成功，其他结果保持不变。`
+        : `[${current.error_code || 'PARSE-UNKNOWN'}] ${current.error || '重新解析仍未返回资源。'}`);
+    }
   } catch (error) {
     if (state.viewGeneration === viewGeneration) {
       toast(error.message || '该条链接重新解析失败，请稍后再试。');
@@ -958,7 +1130,8 @@ $('export-diagnostics').addEventListener('click', async () => {
 });
 
 async function exportHistory(format) {
-  const result = await api().export_parse_history(format);
+  const query = $('history-search').value.trim();
+  const result = await api().export_parse_history(format, query, state.historyFilter);
   if (!result.cancelled) toast(result.message || '解析记录导出完成。');
 }
 $('export-history-csv').addEventListener('click', () => exportHistory('csv'));
@@ -966,7 +1139,13 @@ $('export-history-txt').addEventListener('click', () => exportHistory('txt'));
 $('clear-history').addEventListener('click', async () => {
   const bridge = api();
   if (!bridge || !bridge.delete_parse_history) return;
-  const result = await bridge.delete_parse_history(null);
+  const query = $('history-search').value.trim();
+  const hasFilter = Boolean(query || state.historyFilter !== 'all');
+  const promptText = hasFilter
+    ? `确认删除当前筛选出的 ${historyShownCount} 条解析记录吗？`
+    : `确认清空全部 ${historyTotalCount} 条本地解析记录吗？此操作不可撤销。`;
+  if (!window.confirm(promptText)) return;
+  const result = await bridge.delete_parse_history(null, query, state.historyFilter);
   toast(result.message || '已清空本地解析记录。');
   if (result.ok) loadParseHistory();
 });
@@ -1017,7 +1196,11 @@ document.addEventListener('click', (event) => {
   if (!$('runtime-popover').hidden && !event.target.closest('#runtime-popover,#diagnostics-button')) closeDiagnostics();
 });
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && !$('media-preview').hidden) { closeMediaPreview(); return; }
+  if (!$('media-preview').hidden) {
+    if (event.key === 'Escape') { closeMediaPreview(); return; }
+    if (event.key === 'ArrowLeft') { event.preventDefault(); stepMediaPreview(-1); return; }
+    if (event.key === 'ArrowRight') { event.preventDefault(); stepMediaPreview(1); return; }
+  }
   if (event.key === 'Escape' && !$('history-popover').hidden) {
     closeParseHistory();
     $('history-button').focus();
@@ -1069,10 +1252,28 @@ async function monitorParse(jobId, viewGeneration) {
       setParseProgress(completed, total, copy);
       const incoming = status.results || [];
       if (status.done) {
-        const scrollTop = window.scrollY;
-        state.results = incoming.map((result, index) => preserveItemState(result, state.results[index]));
-        render();
-        if (scrollTop > 0) window.scrollTo(0, scrollTop);
+        const prevLength = state.results.length;
+        const incomingMapped = incoming.map((result, index) => preserveItemState(result, state.results[index]));
+        const keepLiveHover = Boolean(
+          lastRendered > 0
+          && lastRendered === incomingMapped.length
+          && hoverCard
+          && hoverCard.isConnected,
+        );
+        state.results = incomingMapped;
+        if (keepLiveHover) {
+          updateSummary();
+          applyVisibility();
+          syncFilterButtons();
+          updateCounter();
+          syncResultPresence();
+        } else if (lastRendered > 0 && incomingMapped.length > prevLength) {
+          appendSourceSections(prevLength);
+        } else {
+          const scrollTop = window.scrollY;
+          render();
+          if (scrollTop > 0) window.scrollTo(0, scrollTop);
+        }
       } else if (incoming.length > lastRendered) {
         const prevLength = state.results.length;
         state.results = incoming.map((result, index) => preserveItemState(result, state.results[index]));
@@ -1105,14 +1306,19 @@ async function startParseText(rawText, profileMode = false) {
     return false;
   }
   const total = profileMode ? 1 : Math.min(extractInputLinks(rawText).length, state.maxBatchLinks);
-  const viewGeneration = ++state.viewGeneration;
-  state.results = [];
-  syncResultPresence();
-  $('workspace').hidden = true;
   setBusy(true, total);
   try {
     const job = await api().start_parse(rawText, profileMode);
     if (!job.ok) throw new Error(job.message);
+    const viewGeneration = ++state.viewGeneration;
+    stopHoverPreview();
+    state.results = [];
+    $('results').innerHTML = '';
+    setDuplicateDetails([]);
+    setFailureDetails([]);
+    setDownloadStatus('');
+    syncResultPresence();
+    $('workspace').hidden = true;
     state.parseJobId = job.job_id;
     state.filter = 'all';
     state.hideSaved = false;
@@ -1125,30 +1331,16 @@ async function startParseText(rawText, profileMode = false) {
   }
 }
 
-$('parse').addEventListener('click', async () => {
-  const profileMode = $('profile-mode').checked;
-  const total = profileMode ? 1 : Math.min(extractInputLinks($('links').value).length, state.maxBatchLinks);
-  const viewGeneration = ++state.viewGeneration;
-  state.results = [];
-  syncResultPresence();
-  $('workspace').hidden = true;
-  setBusy(true, total);
-  try {
-    const job = await api().start_parse($('links').value, profileMode);
-    if (!job.ok) throw new Error(job.message);
-    state.parseJobId = job.job_id;
-    state.filter = 'all';
-    state.hideSaved = false;
-    monitorParse(job.job_id, viewGeneration);
-  } catch (error) {
-    setBusy(false);
-    toast(error.message || '解析过程出现异常，请重新打开程序后再试。');
-  }
+$('parse').addEventListener('click', () => {
+  startParseText($('links').value, $('profile-mode').checked);
 });
 
 window.PickerWorkspace = {
   toast,
   copyToClipboard,
+  isParseBusy() {
+    return Boolean(state.parseInProgress || state.retryGroup !== null);
+  },
   maxBatchLinks() {
     return Math.max(1, Number(state.maxBatchLinks) || 30);
   },
@@ -1157,6 +1349,10 @@ window.PickerWorkspace = {
     closeDiagnostics();
   },
   loadPreparsedResults(incomingResults = []) {
+    if (state.parseInProgress || state.retryGroup !== null) {
+      toast('主界面正在解析，请等待当前任务完成后再打开预解析结果。');
+      return false;
+    }
     const valid = Array.isArray(incomingResults) ? incomingResults : [];
     if (!valid.length) return false;
     state.viewGeneration += 1;
@@ -1198,10 +1394,10 @@ $('sel-invert').addEventListener('click', () => {
   updateCounter();
 });
 // 筛选仅切换 CSS class + 空态，不重建 DOM。
-function setFilter(next) { state.filter = state.filter === next ? 'all' : next; applyVisibility(); syncFilterButtons(); }
+function setFilter(next) { state.filter = state.filter === next ? 'all' : next; applyVisibility(); syncFilterButtons(); updateCounter(); }
 $('filter-video').addEventListener('click', () => setFilter('video'));
 $('filter-image').addEventListener('click', () => setFilter('image'));
-$('hide-saved').addEventListener('click', () => { state.hideSaved = !state.hideSaved; applyVisibility(); syncFilterButtons(); });
+$('hide-saved').addEventListener('click', () => { state.hideSaved = !state.hideSaved; applyVisibility(); syncFilterButtons(); updateCounter(); });
 
 /* ── 保存栏 ─────────────────────────── */
 $('choose').addEventListener('click', async () => {
@@ -1215,6 +1411,9 @@ $('open-folder').addEventListener('click', async () => {
   if (!result.ok) toast(result.message || '无法打开保存目录。');
 });
 $('download').addEventListener('click', () => startSave(selectedValues()));
+if ($('download-visible')) {
+  $('download-visible').addEventListener('click', () => startSave(visibleSelectedValues()));
+}
 $('cancel-download').addEventListener('click', async () => {
   if (!state.activeDownloadJobId) return;
   const button = $('cancel-download');

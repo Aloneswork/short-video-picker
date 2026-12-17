@@ -102,7 +102,7 @@
             <input id="plugin-auto-preparse-toggle" type="checkbox">
             <span>后台预解析</span>
           </label>
-          <p class="plugin-hint">移交解析后自动删除新增记录并在后台限速取消收藏（每条 1~4 秒，3 秒内最多 3 条），不改动基点视频。</p>
+          <p class="plugin-hint">解析成功后自动清理新增记录并在后台限速取消对应收藏（每条 1~4 秒，3 秒内最多 3 条），不改动基点视频。</p>
         </div>
         <div class="plugin-row">
           <button class="button light" id="plugin-check-now-btn" type="button">立即扫描</button>
@@ -228,6 +228,7 @@
         <span class="save-progress" id="save-progress"><span class="progress-track"><span class="progress-fill" id="progress-fill"></span></span></span>
         <span class="save-status" id="download-status" role="status" aria-live="polite" hidden></span>
         <button class="button danger" id="cancel-download" type="button" hidden>取消保存</button>
+        <button class="button light" id="download-visible" type="button" hidden title="仅保存当前筛选视图中可见的已选资源">仅存可见</button>
         <button class="button primary" id="download" type="button" disabled title="请先勾选要保存的资源">保存已选资源</button>
       </div>
       <details class="duplicate-details" id="duplicate-details" hidden>

@@ -651,7 +651,7 @@ class FavoritesPluginTests(unittest.TestCase):
         self.assertNotIn("onerror=", plugin_js)
         self.assertIn("plugin_consume_preparsed", plugin_js)
         self.assertIn("plugin_start_unfavorite", plugin_js)
-        self.assertIn("handOverAndUnfavorite", plugin_js)
+        self.assertIn("isParseBusy", plugin_js)
         self.assertIn("pendingItems.slice(0, maxBatch)", plugin_js)
         self.assertIn("!preparseEnabled", plugin_js)
         self.assertIn("baselinePickerOpen", plugin_js)
@@ -985,6 +985,111 @@ class FavoritesPluginTests(unittest.TestCase):
                 st = plugin.get_state()
                 self.assertTrue(st["logged_in"])
                 self.assertEqual(st["account_name"], "倒计时测试")
+            finally:
+                plugin.shutdown()
+
+    def test_anchor_miss_circuit_breaker_prevents_historical_favorites_enqueue(self):
+        v_base = FavoriteVideo("7499999999999999999", "https://www.douyin.com/video/7499999999999999999", "原基点")
+        v_old1 = FavoriteVideo("7411111111111111111", "https://www.douyin.com/video/7411111111111111111", "历史旧视频1")
+        v_old2 = FavoriteVideo("7411111111111111112", "https://www.douyin.com/video/7411111111111111112", "历史旧视频2")
+
+        # Direct helper check: baseline/watermark configured but absent -> empty additions.
+        additions, anchor_hit, _wm = compute_incremental_additions([v_old1, v_old2], v_base.aweme_id, [v_base.aweme_id], set())
+        self.assertFalse(anchor_hit)
+        self.assertEqual(additions, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = DouyinFavoritesPlugin(
+                plugin_dir=Path(tmp) / "plugin",
+                browser_factory=lambda prof, *, headless=True: _FakeBrowser(
+                    prof, headless=headless, videos=[v_old1, v_old2]
+                ),
+            )
+            try:
+                plugin.store.update_state({"logged_in": True})
+                plugin.select_folder("__all__", "全部收藏")
+                plugin.set_baseline(v_base.aweme_id, title=v_base.title, snapshot_ids=[v_base.aweme_id])
+                res = plugin.check_now()
+                self.assertTrue(res["ok"])
+                self.assertTrue(res.get("anchor_missed"))
+                self.assertEqual(res["new_count"], 0)
+                st = plugin.get_state()
+                self.assertEqual(st["pending_count"], 0)
+                self.assertEqual(st["unfavorite_count"], 0)
+                self.assertIn("基点", st["last_error"])
+            finally:
+                plugin.shutdown()
+
+    def test_logout_clears_scan_records_unfavorite_queue_and_baseline(self):
+        v1 = FavoriteVideo("7488888888888888881", "https://www.douyin.com/video/7488888888888888881", "待处理1")
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = DouyinFavoritesPlugin(
+                plugin_dir=Path(tmp) / "plugin",
+                browser_factory=lambda prof, *, headless=True: _FakeBrowser(prof, headless=headless),
+            )
+            try:
+                plugin.store.update_state({"logged_in": True, "account_name": "账号A"})
+                plugin.select_folder("9988", "收藏夹A")
+                plugin.set_baseline("7499999999999999999", title="基点A")
+                added = plugin.store.add_discovered_videos([v1], folder_id="9988", folder_name="收藏夹A")
+                plugin.store.add_unfavorite_candidates(added, baseline_aweme_id="7499999999999999999")
+                self.assertEqual(plugin.get_state()["pending_count"], 1)
+                self.assertEqual(plugin.get_state()["unfavorite_count"], 1)
+
+                st_after = plugin.logout()
+                self.assertFalse(st_after["logged_in"])
+                self.assertEqual(st_after["account_name"], "")
+                self.assertEqual(st_after["selected_folder_id"], "")
+                self.assertEqual(st_after["baseline_aweme_id"], "")
+                self.assertEqual(st_after["pending_count"], 0)
+                self.assertEqual(st_after["unfavorite_count"], 0)
+                self.assertFalse(plugin.store.links_file_path.exists())
+                raw_state = plugin.store.load_state()
+                self.assertEqual(raw_state["seen_aweme_ids"], [])
+                self.assertEqual(raw_state["watermark_ids"], [])
+                self.assertEqual(raw_state["ignored_unfavorite_ids"], [])
+            finally:
+                plugin.shutdown()
+
+    def test_mark_links_parsed_triggers_unfavorite_only_for_succeeded_links(self):
+        unfavorited_ids: list[str] = []
+        v1 = FavoriteVideo("7488888888888888881", "https://www.douyin.com/video/7488888888888888881", "成功项")
+        v2 = FavoriteVideo("7488888888888888882", "https://www.douyin.com/video/7488888888888888882", "失败项")
+
+        class _UnfavBrowser(_FakeBrowser):
+            def unfavorite_videos(self, targets, *, rate_limiter=None, stop_event=None, on_item_start=None, on_item_result=None):
+                for entry in targets:
+                    unfavorited_ids.append(entry["aweme_id"])
+                    if on_item_result:
+                        on_item_result(entry["aweme_id"], True, "")
+                return {"logged_in": True, "succeeded": len(targets), "failed": 0, "risk_aborted": False, "message": "ok"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = DouyinFavoritesPlugin(
+                plugin_dir=Path(tmp) / "plugin",
+                browser_factory=lambda prof, *, headless=True: _UnfavBrowser(prof, headless=headless),
+                rate_limiter_factory=lambda: UnfavoriteRateLimiter(min_delay=0.0, max_jitter=0.0, sleep_fn=lambda _s: None),
+            )
+            try:
+                plugin.store.update_state({"logged_in": True})
+                added = plugin.store.add_discovered_videos([v1, v2], folder_id="__all__", folder_name="全部收藏")
+                plugin.store.add_unfavorite_candidates(added, baseline_aweme_id="")
+                # Only v1 succeeded parsing; v2 failed and must stay in both queues.
+                removed = plugin.mark_links_parsed([v1.share_url])
+                self.assertEqual(removed, 1)
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline and (plugin.get_state()["unfavoriting"] or not unfavorited_ids):
+                    time.sleep(0.05)
+                self.assertEqual(unfavorited_ids, [v1.aweme_id])
+                st = plugin.get_state()
+                self.assertEqual([item["aweme_id"] for item in st["queue"]], [v2.aweme_id])
+                self.assertEqual([item["aweme_id"] for item in st["unfavorite_queue"]], [v2.aweme_id])
+                # Summary-only state omits queue arrays while reporting accurate counts.
+                light = plugin.get_state(include_queues=False)
+                self.assertFalse(light["queues_included"])
+                self.assertEqual(light["queue"], [])
+                self.assertEqual(light["pending_count"], 1)
+                self.assertEqual(light["unfavorite_count"], 1)
             finally:
                 plugin.shutdown()
 

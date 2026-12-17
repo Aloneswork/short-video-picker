@@ -42,5 +42,7 @@ assert.deepEqual(
 );
 
 const appJs = readFileSync(new URL('../assets/app.js', import.meta.url), 'utf8');
-assert(appJs.includes('state.results[group] = preserveItemState(retryResult(previous, status), previous)'));
+assert(appJs.includes('state.results[group] = preserveItemState(rawNext, previous)'));
+assert(appJs.includes('state.results[group] = preserveItemState(merged, previous)'));
+assert(appJs.includes("$('results').innerHTML = '';"));
 assert(appJs.includes('state.results = incoming.map((result, index) => preserveItemState(result, state.results[index]))'));

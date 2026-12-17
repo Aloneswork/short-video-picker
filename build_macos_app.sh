@@ -69,7 +69,9 @@ if [[ "$SKIP_TESTS" != "1" ]]; then
   fi
   PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$TEST_PYTHONPATH" "$PYTHON_BIN" -m pytest -q -p no:cacheprovider
   if command -v node >/dev/null 2>&1; then
-    node --check "$ROOT/assets/app-core.js" "$ROOT/assets/app.js" "$ROOT/assets/plugin.js"
+    for js_file in "$ROOT/assets/app-core.js" "$ROOT/assets/app.js" "$ROOT/assets/plugin.js"; do
+      node --check "$js_file"
+    done
     node --test "$ROOT/tests/test_hover_preview.mjs" "$ROOT/tests/test_selection_stream.mjs"
   fi
 fi

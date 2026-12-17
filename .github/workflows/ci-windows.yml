@@ -50,12 +50,15 @@ jobs:
           python -m py_compile `
             app.py app_config.py app_logging.py core.py desktop.py `
             parser_assistant.py preview_cache.py public_browser.py platform_support.py `
-            plugins/douyin_favorites.py
+            tray_support.py plugins/douyin_favorites.py
 
       - name: Check JavaScript syntax
         shell: pwsh
         run: |
-          node --check assets/app-core.js assets/app.js assets/plugin.js
+          foreach ($f in @('assets/app-core.js', 'assets/app.js', 'assets/plugin.js')) {
+            node --check $f
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs
 
       - name: Check release metadata and source cleanliness
