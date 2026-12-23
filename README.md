@@ -12,7 +12,7 @@
   </p>
 </div>
 
-> 当前发行版：**v2.12.2（Build 49）** · 完整版本更新说明见 [RELEASE_NOTES.md](RELEASE_NOTES.md)
+> 当前发行版：**v2.12.2（Build 50）** · 完整版本更新说明见 [RELEASE_NOTES.md](RELEASE_NOTES.md)
 
 ![主界面：粘贴公开抖音分享内容并解析](assets/screenshots/main-window.png)
 

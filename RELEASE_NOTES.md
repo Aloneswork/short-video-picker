@@ -1,4 +1,4 @@
-# 视频资源整理 v2.12.2（Build 49）
+# 视频资源整理 v2.12.2（Build 50）
 
 发布日期：2026-12-17
 
@@ -29,7 +29,7 @@
   - 将 `www.douyin.com/slides/<id>` 统一规范为官方可解析路由 `https://www.iesdouyin.com/share/slides/<id>/`，解决 `DY-PAGE-SHELL` 长时间超时失败问题。
 
 ### 2. Windows x64 / macOS 双端同步与主程序增强
-- **原生后台运行与右上角/系统托盘常驻（双端通用）**：点击窗口关闭按钮（`×`）自动收起到后台静默运行且不在前台挂起（macOS 切为 Accessory 模式隐藏 Dock 并在屏幕右上角菜单栏常驻图标，Windows 隐藏任务栏并在右下角系统托盘常驻图标）；点击最小化按钮（`-`）保持系统默认前台最小化到 Dock / 任务栏；支持通过常驻图标菜单随时恢复窗口、查看监控状态、收起到后台或彻底退出程序（未保存结果弹窗确认），后台新动态同步展示角标/提示。
+- **原生后台运行与右上角/系统托盘常驻（双端通用，Build 50 强化）**：点击窗口关闭按钮（`×`）自动收起到后台静默运行且不在前台挂起（macOS 切为 Accessory 模式隐藏 Dock 并在屏幕右上角菜单栏常驻图标，Windows 隐藏任务栏并在右下角系统托盘常驻图标）；点击最小化按钮（`-`）保持系统默认前台最小化到 Dock / 任务栏；支持通过常驻图标菜单随时恢复窗口、查看监控状态、收起到后台或彻底退出程序（未保存结果弹窗确认），后台新动态同步展示角标/提示。Build 50 补齐 macOS `NSApplicationDelegate` 重开事件（`applicationShouldHandleReopen:hasVisibleWindows:`）与激活自恢复、休眠唤醒/屏幕变化状态栏图标自愈，并在 `windowShouldClose_` 下一帧平滑切换 Accessory 策略且避免后台态误写 Dock 角标，彻底解决重复打开程序或唤醒后仅剩 Dock 图标、无状态栏图标且无法唤出主窗口的问题。
 - **全链路可靠性与筛选体验升级（Build 49）**：
   - 修复长文件名截断丢序号导致的并发下载同名覆盖、断点续传 `Content-Range` 与错误网页响应校验、连续解析旧卡片 DOM 索引碰撞、解析中载入预解析锁死界面、同封面不同 Live 流被视觉指纹误去重，以及 CI/构建脚本 `node --check` 多参数漏检问题；
   - 筛选栏明确区分「保存全部已选」与「仅存可见」、历史记录新增清空二次确认 / 按当前筛选删除与导出 /「部分成功」状态；多条单视频采用紧凑多列网格、主页模式防跨作者混入并补充封面/标题与增量重试；提升浅深色文字对比度、大图视频单击暂停与左右方向键切换、托盘精确复用监控状态并检查活跃任务退出确认。
@@ -42,7 +42,7 @@
 
 - Python 回归测试 **136 passed, 7 skipped**（macOS，覆盖核心解析、并发安全命名、断点续传范围与载荷校验、安全防护、80 并发缩略图压测、视频首帧兜底、Live 去重保护、主页作者一致性、双端登录 Cookie 落盘与 30 秒保留确认、基点熔断、退登全清、解析后取消收藏、原生后台与托盘常驻、筛选历史及收藏监控插件全流程）。
 - 前端检查：逐文件 `node --check`（`app-core.js` / `app.js` / `plugin.js`）与 `node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs` 全部通过。
-- macOS（Build 49）自包含产物已通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告）；Windows x64 源码与 CI 已同步。
+- macOS（Build 50）自包含产物已通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告）；Windows x64 源码与 CI 已同步。
 
 ## 发行与校验说明
 

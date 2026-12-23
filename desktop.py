@@ -112,10 +112,14 @@ def _capture_main_hwnd() -> None:
 
 def _apply_dock_badge(label: str, only_when_inactive: bool = False) -> None:
     """Update the native attention badge on AppKit's main thread."""
+    if _MAIN_TRAY is not None and _MAIN_TRAY.is_in_background:
+        # While hidden in macOS Accessory mode, badge updates belong strictly
+        # to the top-right menu bar icon so macOS does not revive a Dock tile.
+        return
     try:
-        from AppKit import NSApp
+        from AppKit import NSApplication
 
-        app = NSApp()
+        app = NSApplication.sharedApplication()
         if app is None or (only_when_inactive and app.isActive()):
             return
         app.dockTile().setBadgeLabel_(label or None)
@@ -1311,13 +1315,17 @@ def main() -> None:
 
     def on_shown() -> None:
         _capture_main_hwnd()
-        tray.install()
+        tray.ensure_ready()
         LOGGER.info("webview_event shown")
+
+    def on_loaded() -> None:
+        tray.ensure_ready()
+        LOGGER.info("webview_event loaded")
 
     window.events.shown += on_shown
     window.events.restored += lambda: _schedule_dock_badge("")
     window.events.before_load += lambda: LOGGER.info("webview_event before_load")
-    window.events.loaded += lambda: LOGGER.info("webview_event loaded")
+    window.events.loaded += on_loaded
     if debug_enabled:
         os.environ["PYWEBVIEW_LOG"] = "DEBUG"
     LOGGER.info(

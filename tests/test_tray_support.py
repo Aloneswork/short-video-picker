@@ -20,12 +20,16 @@ class _FakeTrayBackend:
         self.show_calls = 0
         self.cleanup_calls = 0
         self.wake_calls = 0
+        self.ensure_visible_calls = 0
         self.badges: list[tuple[str, bool]] = []
         self.confirm_calls: list[tuple[str, str, str]] = []
 
     def install(self) -> bool:
         self.installed = self.install_ok
         return self.install_ok
+
+    def ensure_visible(self) -> None:
+        self.ensure_visible_calls += 1
 
     def apply_hide_to_background(self) -> None:
         self.hide_calls += 1
@@ -222,17 +226,63 @@ class BackgroundTrayTests(unittest.TestCase):
             desktop._schedule_dock_badge("4", only_when_inactive=True)
         self.assertIn(("4", True), backend.badges)
 
-    @unittest.skipUnless(IS_MACOS, "macOS AppKit status bar test")
-    def test_macos_status_bar_backend_installs_and_cleans_up(self):
-        import AppKit
+    def test_ensure_ready_installs_once_then_reasserts_visibility(self):
+        ctrl, backend, _window, _api, _prepare = self._make_controller()
+        self.assertTrue(ctrl.ensure_ready())
+        self.assertTrue(ctrl.enabled)
+        self.assertEqual(backend.ensure_visible_calls, 0)
 
-        AppKit.NSApplication.sharedApplication()
-        fake_window = MagicMock(native=None)
+        self.assertTrue(ctrl.ensure_ready())
+        self.assertEqual(backend.ensure_visible_calls, 1)
+
+    def test_apply_dock_badge_skips_dock_tile_while_in_background(self):
+        import sys
+        from types import SimpleNamespace
+
+        ctrl, _backend, _window, _api, _prepare = self._make_controller()
+        self.assertTrue(ctrl.install())
+        ctrl.hide_to_background()
+        fake_dock_tile = MagicMock()
+        fake_app = MagicMock(isActive=MagicMock(return_value=False))
+        fake_app.dockTile.return_value = fake_dock_tile
+        fake_appkit = SimpleNamespace(
+            NSApplication=SimpleNamespace(sharedApplication=MagicMock(return_value=fake_app))
+        )
+        with patch.object(desktop, "_MAIN_TRAY", ctrl):
+            with patch.dict(sys.modules, {"AppKit": fake_appkit}):
+                desktop._apply_dock_badge("3", only_when_inactive=True)
+        fake_appkit.NSApplication.sharedApplication.assert_not_called()
+        fake_dock_tile.setBadgeLabel_.assert_not_called()
+
+    @unittest.skipUnless(IS_MACOS, "macOS AppKit status bar test")
+    def test_macos_status_bar_backend_installs_reopen_delegate_and_recovers(self):
+        import AppKit
+        import Foundation
+
+        class _OrigDelegate(AppKit.NSObject):
+            def applicationShouldTerminate_(self, app):
+                self._terminated_called = True
+                return Foundation.NO
+
+            def applicationSupportsSecureRestorableState_(self, app):
+                return Foundation.YES
+
+        app = AppKit.NSApplication.sharedApplication()
+        prev_delegate = app.delegate()
+        orig_delegate = _OrigDelegate.alloc().init()
+        orig_delegate._terminated_called = False
+        app.setDelegate_(orig_delegate)
+
+        fake_native = MagicMock()
+        fake_native.isVisible.return_value = False
+        fake_native.isMiniaturized.return_value = False
+        fake_window = MagicMock(native=fake_native)
+        show_calls: list[int] = []
         icon_path = Path(__file__).resolve().parents[1] / "assets" / "app-icon-macos.png"
         backend = _MacOSTrayBackend(
             window=fake_window,
             icon_path=icon_path,
-            on_show=lambda: None,
+            on_show=lambda: show_calls.append(1),
             on_hide=lambda: None,
             on_quit=lambda: None,
             status_provider=lambda: "收藏监控：后台监控中",
@@ -240,6 +290,7 @@ class BackgroundTrayTests(unittest.TestCase):
         try:
             self.assertTrue(backend.install())
             self.assertIsNotNone(backend._status_item)
+            self.assertIs(app.delegate(), backend._app_delegate_proxy)
             button = backend._status_item.button()
             self.assertIsNotNone(button)
             self.assertIsNotNone(button.image())
@@ -249,9 +300,43 @@ class BackgroundTrayTests(unittest.TestCase):
             self.assertEqual(button.title(), " 2")
             backend.set_badge("")
             self.assertEqual(button.title(), "")
+
+            # Reopen (clicking Dock icon or relaunching .app) must restore the window.
+            reopen_res = backend._app_delegate_proxy.applicationShouldHandleReopen_hasVisibleWindows_(
+                app, False
+            )
+            self.assertTrue(bool(reopen_res))
+            self.assertEqual(len(show_calls), 1)
+
+            # Termination must forward cleanly to the wrapped delegate.
+            term_res = backend._app_delegate_proxy.applicationShouldTerminate_(app)
+            self.assertEqual(term_res, Foundation.NO)
+            self.assertTrue(orig_delegate._terminated_called)
+
+            # Active + Regular policy + hidden non-minimized window must self-recover.
+            app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyRegular)
+            backend._app_delegate_proxy.applicationDidBecomeActive_(None)
+            self.assertEqual(len(show_calls), 2)
+
+            # Do NOT hijack when a modal quit prompt is open or window is minimized.
+            backend._modal_prompt_active = True
+            backend._app_delegate_proxy.applicationDidBecomeActive_(None)
+            self.assertEqual(len(show_calls), 2)
+            backend._modal_prompt_active = False
+            fake_native.isMiniaturized.return_value = True
+            backend._app_delegate_proxy.applicationDidBecomeActive_(None)
+            self.assertEqual(len(show_calls), 2)
+
+            # Losing the status item is healed by ensure_visible().
+            AppKit.NSStatusBar.systemStatusBar().removeStatusItem_(backend._status_item)
+            backend._status_item = None
+            backend.ensure_visible()
+            self.assertIsNotNone(backend._status_item)
         finally:
             backend.cleanup()
+            app.setDelegate_(prev_delegate)
         self.assertIsNone(backend._status_item)
+        self.assertIsNone(backend._app_delegate_proxy)
 
 
 if __name__ == "__main__":

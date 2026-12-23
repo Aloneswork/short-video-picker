@@ -30,6 +30,7 @@ from platform_support import APP_NAME, IS_MACOS, IS_WINDOWS
 LOGGER = configure_logging("tray")
 
 _MACOS_DELEGATE_CLS: Any = None
+_MACOS_APP_DELEGATE_CLS: Any = None
 
 
 def _is_system_or_app_termination() -> bool:
@@ -90,6 +91,84 @@ def _get_macos_delegate_class() -> Any:
     return _MACOS_DELEGATE_CLS
 
 
+def _get_macos_app_delegate_class() -> Any:
+    """Lazily define an NSApplicationDelegate proxy for Dock/reopen & wake recovery.
+
+    pywebview's built-in ``BrowserView.AppDelegate`` does not implement
+    ``applicationShouldHandleReopen:hasVisibleWindows:``. Without it, clicking
+    the Dock icon or relaunching the ``.app`` while hidden in the background
+    (or minimized) does nothing and leaves the window unreachable.
+    """
+    global _MACOS_APP_DELEGATE_CLS
+    if _MACOS_APP_DELEGATE_CLS is not None:
+        return _MACOS_APP_DELEGATE_CLS
+
+    import AppKit
+    import Foundation
+    import objc
+
+    try:
+        protocols = [objc.protocolNamed("NSApplicationDelegate")]
+    except Exception:
+        protocols = []
+
+    class _ShortVideoPickerAppDelegate(AppKit.NSObject, protocols=protocols):
+        def applicationShouldHandleReopen_hasVisibleWindows_(
+            self, app: Any, has_visible_windows: bool
+        ) -> bool:
+            controller = getattr(self, "_controller", None)
+            if controller is not None:
+                try:
+                    controller._handle_macos_reopen(bool(has_visible_windows))
+                except Exception:
+                    LOGGER.warning("macos_reopen_handler_failed", exc_info=True)
+            return Foundation.YES
+
+        def applicationDidBecomeActive_(self, notification: Any) -> None:
+            controller = getattr(self, "_controller", None)
+            if controller is not None:
+                try:
+                    controller._handle_macos_did_become_active()
+                except Exception:
+                    LOGGER.debug("macos_did_become_active_handler_failed", exc_info=True)
+            orig = getattr(self, "_original", None)
+            if orig is not None and orig.respondsToSelector_("applicationDidBecomeActive:"):
+                orig.applicationDidBecomeActive_(notification)
+
+        def applicationShouldTerminate_(self, app: Any) -> Any:
+            orig = getattr(self, "_original", None)
+            if orig is not None and orig.respondsToSelector_("applicationShouldTerminate:"):
+                return orig.applicationShouldTerminate_(app)
+            return getattr(AppKit, "NSTerminateNow", 1)
+
+        def applicationSupportsSecureRestorableState_(self, app: Any) -> bool:
+            orig = getattr(self, "_original", None)
+            if orig is not None and orig.respondsToSelector_(
+                "applicationSupportsSecureRestorableState:"
+            ):
+                return orig.applicationSupportsSecureRestorableState_(app)
+            return Foundation.YES
+
+        def systemDidWake_(self, notification: Any) -> None:
+            controller = getattr(self, "_controller", None)
+            if controller is not None:
+                try:
+                    controller._handle_macos_environment_change("wake")
+                except Exception:
+                    LOGGER.debug("macos_wake_handler_failed", exc_info=True)
+
+        def screenParametersChanged_(self, notification: Any) -> None:
+            controller = getattr(self, "_controller", None)
+            if controller is not None:
+                try:
+                    controller._handle_macos_environment_change("screen_change")
+                except Exception:
+                    LOGGER.debug("macos_screen_change_handler_failed", exc_info=True)
+
+    _MACOS_APP_DELEGATE_CLS = _ShortVideoPickerAppDelegate
+    return _MACOS_APP_DELEGATE_CLS
+
+
 class _MacOSTrayBackend:
     """AppKit NSStatusBar icon (top-right menu bar) + Accessory background mode."""
 
@@ -102,6 +181,7 @@ class _MacOSTrayBackend:
         on_hide: Callable[[], None],
         on_quit: Callable[[], None],
         status_provider: Callable[[], str],
+        on_installed: Callable[[], None] | None = None,
     ) -> None:
         self._window = window
         self._icon_path = Path(icon_path)
@@ -109,14 +189,192 @@ class _MacOSTrayBackend:
         self._on_hide = on_hide
         self._on_quit = on_quit
         self._status_provider = status_provider
+        self._on_installed = on_installed
         self._status_item: Any = None
+        self._icon_image: Any = None
         self._delegate: Any = None
         self._menu: Any = None
         self._show_item: Any = None
         self._hide_item: Any = None
         self._status_menu_item: Any = None
+        self._app_delegate_proxy: Any = None
+        self._orig_app_delegate: Any = None
+        self._observers_registered = False
         self._in_background = False
+        self._hiding_in_progress = False
+        self._modal_prompt_active = False
         self._installed = False
+        self._last_badge = ""
+
+    @staticmethod
+    def _shared_app(AppKit: Any) -> Any:
+        try:
+            app = AppKit.NSApplication.sharedApplication()
+            if app is not None:
+                return app
+        except Exception:
+            pass
+        try:
+            return AppKit.NSApp()
+        except Exception:
+            return None
+
+    def _create_status_item_on_main(self, AppKit: Any) -> bool:
+        if self._status_item is not None:
+            try:
+                AppKit.NSStatusBar.systemStatusBar().removeStatusItem_(self._status_item)
+            except Exception:
+                pass
+            self._status_item = None
+
+        status_bar = AppKit.NSStatusBar.systemStatusBar()
+        item = status_bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
+        if hasattr(item, "setBehavior_"):
+            try:
+                item.setBehavior_(0)
+            except Exception:
+                pass
+        if hasattr(item, "setVisible_"):
+            try:
+                item.setVisible_(True)
+            except Exception:
+                pass
+
+        button = item.button()
+        if button is not None:
+            image = self._icon_image
+            if image is None and self._icon_path.is_file():
+                image = AppKit.NSImage.alloc().initWithContentsOfFile_(str(self._icon_path))
+                if image is not None:
+                    image.setSize_(AppKit.NSMakeSize(18.0, 18.0))
+                    image.setTemplate_(False)
+                    self._icon_image = image
+            if image is not None:
+                button.setImage_(image)
+                button.setImagePosition_(getattr(AppKit, "NSImageLeft", 2))
+                if self._last_badge:
+                    button.setTitle_(f" {self._last_badge}")
+            else:
+                button.setTitle_("视")
+            button.setToolTip_(APP_NAME)
+
+        if self._delegate is None:
+            delegate_cls = _get_macos_delegate_class()
+            delegate = delegate_cls.alloc().init()
+            delegate._controller = self
+            self._delegate = delegate
+
+        if self._menu is None:
+            menu = AppKit.NSMenu.alloc().init()
+            menu.setAutoenablesItems_(False)
+            menu.setDelegate_(self._delegate)
+
+            show_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                "显示主窗口", "showWindow:", ""
+            )
+            show_item.setTarget_(self._delegate)
+            menu.addItem_(show_item)
+
+            hide_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                "收起到后台", "hideWindow:", ""
+            )
+            hide_item.setTarget_(self._delegate)
+            menu.addItem_(hide_item)
+
+            menu.addItem_(AppKit.NSMenuItem.separatorItem())
+
+            status_item_row = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                f"{APP_NAME} · 运行中", None, ""
+            )
+            status_item_row.setEnabled_(False)
+            menu.addItem_(status_item_row)
+
+            menu.addItem_(AppKit.NSMenuItem.separatorItem())
+
+            quit_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                "退出程序", "quitApp:", ""
+            )
+            quit_item.setTarget_(self._delegate)
+            menu.addItem_(quit_item)
+
+            self._menu = menu
+            self._show_item = show_item
+            self._hide_item = hide_item
+            self._status_menu_item = status_item_row
+
+        item.setMenu_(self._menu)
+        self._status_item = item
+        return True
+
+    def _install_app_delegate_and_observers_on_main(self, AppKit: Any) -> None:
+        app = self._shared_app(AppKit)
+        if app is None:
+            return
+        try:
+            import Foundation
+        except Exception:
+            Foundation = None
+
+        if self._app_delegate_proxy is None:
+            proxy_cls = _get_macos_app_delegate_class()
+            proxy = proxy_cls.alloc().init()
+            proxy._controller = self
+            proxy._original = None
+            self._app_delegate_proxy = proxy
+
+        current_delegate = app.delegate()
+        if current_delegate is not self._app_delegate_proxy:
+            self._orig_app_delegate = current_delegate
+            self._app_delegate_proxy._original = current_delegate
+            app.setDelegate_(self._app_delegate_proxy)
+            LOGGER.info(
+                "macos_app_delegate_wrapped has_original=%s",
+                current_delegate is not None,
+            )
+
+        if not self._observers_registered:
+            try:
+                ws = AppKit.NSWorkspace.sharedWorkspace()
+                if ws is not None:
+                    ws.notificationCenter().addObserver_selector_name_object_(
+                        self._app_delegate_proxy,
+                        "systemDidWake:",
+                        AppKit.NSWorkspaceDidWakeNotification,
+                        None,
+                    )
+                if Foundation is not None:
+                    Foundation.NSNotificationCenter.defaultCenter().addObserver_selector_name_object_(
+                        self._app_delegate_proxy,
+                        "screenParametersChanged:",
+                        AppKit.NSApplicationDidChangeScreenParametersNotification,
+                        None,
+                    )
+                self._observers_registered = True
+            except Exception:
+                LOGGER.debug("macos_tray_observers_setup_failed", exc_info=True)
+
+    def _ensure_status_item_visible_on_main(self, AppKit: Any) -> None:
+        self._install_app_delegate_and_observers_on_main(AppKit)
+        if self._status_item is None:
+            LOGGER.info("macos_tray_status_item_recreating reason=missing")
+            self._create_status_item_on_main(AppKit)
+            return
+        try:
+            button = self._status_item.button()
+        except Exception:
+            button = None
+        if button is None:
+            LOGGER.info("macos_tray_status_item_recreating reason=no_button")
+            self._create_status_item_on_main(AppKit)
+            return
+        try:
+            if hasattr(self._status_item, "isVisible") and not self._status_item.isVisible():
+                LOGGER.info("macos_tray_status_item_reasserting_visible")
+                self._status_item.setVisible_(True)
+            elif hasattr(self._status_item, "setVisible_"):
+                self._status_item.setVisible_(True)
+        except Exception:
+            LOGGER.debug("macos_tray_reassert_visible_failed", exc_info=True)
 
     def install(self) -> bool:
         try:
@@ -126,73 +384,24 @@ class _MacOSTrayBackend:
             LOGGER.warning("macos_tray_import_failed", exc_info=True)
             return False
 
+        if self._installed and self._status_item is not None:
+            self.ensure_visible()
+            return True
+
         ready = threading.Event()
         outcome = {"ok": False}
 
         def _setup() -> None:
             try:
-                status_bar = AppKit.NSStatusBar.systemStatusBar()
-                item = status_bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
-                button = item.button()
-                if button is not None:
-                    image = None
-                    if self._icon_path.is_file():
-                        image = AppKit.NSImage.alloc().initWithContentsOfFile_(str(self._icon_path))
-                    if image is not None:
-                        image.setSize_(AppKit.NSMakeSize(18.0, 18.0))
-                        image.setTemplate_(False)
-                        button.setImage_(image)
-                        button.setImagePosition_(getattr(AppKit, "NSImageLeft", 2))
-                    else:
-                        button.setTitle_("视")
-                    button.setToolTip_(APP_NAME)
-
-                delegate_cls = _get_macos_delegate_class()
-                delegate = delegate_cls.alloc().init()
-                delegate._controller = self
-
-                menu = AppKit.NSMenu.alloc().init()
-                menu.setAutoenablesItems_(False)
-                menu.setDelegate_(delegate)
-
-                show_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                    "显示主窗口", "showWindow:", ""
-                )
-                show_item.setTarget_(delegate)
-                menu.addItem_(show_item)
-
-                hide_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                    "收起到后台", "hideWindow:", ""
-                )
-                hide_item.setTarget_(delegate)
-                menu.addItem_(hide_item)
-
-                menu.addItem_(AppKit.NSMenuItem.separatorItem())
-
-                status_item_row = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                    f"{APP_NAME} · 运行中", None, ""
-                )
-                status_item_row.setEnabled_(False)
-                menu.addItem_(status_item_row)
-
-                menu.addItem_(AppKit.NSMenuItem.separatorItem())
-
-                quit_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                    "退出程序", "quitApp:", ""
-                )
-                quit_item.setTarget_(delegate)
-                menu.addItem_(quit_item)
-
-                item.setMenu_(menu)
-
-                self._status_item = item
-                self._delegate = delegate
-                self._menu = menu
-                self._show_item = show_item
-                self._hide_item = hide_item
-                self._status_menu_item = status_item_row
+                if self._status_item is None:
+                    self._create_status_item_on_main(AppKit)
+                else:
+                    self._ensure_status_item_visible_on_main(AppKit)
+                self._install_app_delegate_and_observers_on_main(AppKit)
                 self._installed = True
                 outcome["ok"] = True
+                if callable(self._on_installed):
+                    self._on_installed()
             except Exception:
                 LOGGER.warning("macos_tray_setup_failed", exc_info=True)
             finally:
@@ -203,11 +412,75 @@ class _MacOSTrayBackend:
                 _setup()
             else:
                 AppHelper.callAfter(_setup)
-                ready.wait(timeout=3.0)
+                ready.wait(timeout=10.0)
         except Exception:
             LOGGER.warning("macos_tray_dispatch_failed", exc_info=True)
             return False
-        return outcome["ok"]
+        return outcome["ok"] or self._installed
+
+    def ensure_visible(self) -> None:
+        try:
+            import AppKit
+            from PyObjCTools import AppHelper
+        except Exception:
+            return
+
+        def _check() -> None:
+            try:
+                self._ensure_status_item_visible_on_main(AppKit)
+            except Exception:
+                LOGGER.debug("macos_tray_ensure_visible_failed", exc_info=True)
+
+        try:
+            if AppKit.NSThread.isMainThread():
+                _check()
+            else:
+                AppHelper.callAfter(_check)
+        except Exception:
+            return
+
+    def _handle_macos_reopen(self, has_visible_windows: bool) -> None:
+        LOGGER.info(
+            "macos_app_reopen has_visible_windows=%s in_background=%s",
+            has_visible_windows,
+            self._in_background,
+        )
+        try:
+            import AppKit
+
+            self._ensure_status_item_visible_on_main(AppKit)
+        except Exception:
+            pass
+        self._on_show()
+
+    def _handle_macos_did_become_active(self) -> None:
+        if self._modal_prompt_active or self._hiding_in_progress:
+            return
+        try:
+            import AppKit
+        except Exception:
+            return
+        app = self._shared_app(AppKit)
+        ns_window = getattr(self._window, "native", None)
+        if app is None or ns_window is None:
+            return
+        regular = getattr(AppKit, "NSApplicationActivationPolicyRegular", 0)
+        try:
+            is_regular = app.activationPolicy() == regular
+            win_visible = bool(ns_window.isVisible())
+            win_minimized = bool(ns_window.isMiniaturized())
+        except Exception:
+            return
+        if is_regular and not win_visible and not win_minimized:
+            LOGGER.info(
+                "macos_active_with_hidden_window_recovering in_background=%s",
+                self._in_background,
+            )
+            self._on_show()
+
+    def _handle_macos_environment_change(self, reason: str) -> None:
+        LOGGER.info("macos_tray_environment_change reason=%s", reason)
+        self.ensure_visible()
 
     def _refresh_menu_state(self) -> None:
         if self._status_menu_item is not None:
@@ -226,34 +499,68 @@ class _MacOSTrayBackend:
 
     def apply_hide_to_background(self) -> None:
         self._in_background = True
+        self._hiding_in_progress = True
         try:
             import AppKit
             from PyObjCTools import AppHelper
         except Exception:
+            self._hiding_in_progress = False
             return
+
+        accessory = getattr(AppKit, "NSApplicationActivationPolicyAccessory", 1)
+
+        def _retry_accessory() -> None:
+            if not self._in_background:
+                return
+            try:
+                app = self._shared_app(AppKit)
+                if app is not None and app.activationPolicy() != accessory:
+                    app.hide_(None)
+                    ok = bool(app.setActivationPolicy_(accessory))
+                    LOGGER.info(
+                        "macos_hide_policy_retry ok=%s policy=%s",
+                        ok,
+                        app.activationPolicy(),
+                    )
+                self._ensure_status_item_visible_on_main(AppKit)
+            except Exception:
+                LOGGER.debug("macos_hide_policy_retry_failed", exc_info=True)
 
         def _hide() -> None:
             try:
+                if not self._in_background:
+                    return
                 ns_window = getattr(self._window, "native", None)
                 if ns_window is not None:
                     fullscreen_mask = getattr(AppKit, "NSWindowStyleMaskFullScreen", 1 << 14)
                     if ns_window.styleMask() & fullscreen_mask:
                         ns_window.toggleFullScreen_(None)
                     ns_window.orderOut_(None)
-                app = AppKit.NSApp()
+                app = self._shared_app(AppKit)
                 if app is not None:
-                    accessory = getattr(AppKit, "NSApplicationActivationPolicyAccessory", 1)
-                    app.setActivationPolicy_(accessory)
+                    app.hide_(None)
+                    ok = bool(app.setActivationPolicy_(accessory))
+                    policy = app.activationPolicy()
+                    LOGGER.info(
+                        "macos_hide_to_background_applied ok=%s policy=%s",
+                        ok,
+                        policy,
+                    )
+                    if not ok or policy != accessory:
+                        AppHelper.callLater(0.15, _retry_accessory)
+                self._ensure_status_item_visible_on_main(AppKit)
             except Exception:
                 LOGGER.warning("macos_hide_to_background_failed", exc_info=True)
+            finally:
+                self._hiding_in_progress = False
 
-        if AppKit.NSThread.isMainThread():
-            _hide()
-        else:
-            AppHelper.callAfter(_hide)
+        # Always defer to the next run-loop tick so a synchronous windowShouldClose_
+        # callback finishes returning NO before we orderOut_ and switch policy.
+        AppHelper.callAfter(_hide)
 
     def apply_show_window(self) -> None:
         self._in_background = False
+        self._hiding_in_progress = False
         try:
             import AppKit
             from PyObjCTools import AppHelper
@@ -261,29 +568,37 @@ class _MacOSTrayBackend:
             return
 
         def _raise_front() -> None:
+            if self._in_background:
+                return
             try:
                 ns_window = getattr(self._window, "native", None)
                 if ns_window is not None:
                     if ns_window.isMiniaturized():
                         ns_window.deminiaturize_(None)
+                    ns_window.orderFrontRegardless()
                     ns_window.makeKeyAndOrderFront_(None)
-                app = AppKit.NSApp()
+                app = self._shared_app(AppKit)
                 if app is not None:
                     app.unhide_(None)
                     app.activateIgnoringOtherApps_(True)
+                    try:
+                        app.dockTile().setBadgeLabel_(None)
+                    except Exception:
+                        pass
             except Exception:
                 LOGGER.debug("macos_raise_window_failed", exc_info=True)
 
         def _show() -> None:
             try:
-                app = AppKit.NSApp()
+                app = self._shared_app(AppKit)
                 if app is not None:
                     regular = getattr(AppKit, "NSApplicationActivationPolicyRegular", 0)
                     app.setActivationPolicy_(regular)
+                self._ensure_status_item_visible_on_main(AppKit)
                 _raise_front()
                 # Re-activate after one run-loop tick because switching from
                 # Accessory -> Regular policy completes asynchronously in AppKit.
-                AppHelper.callLater(0.06, _raise_front)
+                AppHelper.callLater(0.08, _raise_front)
             except Exception:
                 LOGGER.warning("macos_show_window_failed", exc_info=True)
 
@@ -301,13 +616,14 @@ class _MacOSTrayBackend:
 
         def _apply() -> None:
             try:
-                app = AppKit.NSApp()
+                app = self._shared_app(AppKit)
                 if only_when_inactive and not self._in_background and app is not None and app.isActive():
                     return
+                cleaned = str(label or "").strip()
+                self._last_badge = cleaned
                 if self._status_item is not None:
                     button = self._status_item.button()
                     if button is not None:
-                        cleaned = str(label or "").strip()
                         button.setTitle_(f" {cleaned}" if cleaned else "")
             except Exception:
                 return
@@ -328,8 +644,9 @@ class _MacOSTrayBackend:
         result = {"ok": False}
 
         def _prompt() -> None:
+            self._modal_prompt_active = True
             try:
-                app = AppKit.NSApp()
+                app = self._shared_app(AppKit)
                 if app is not None:
                     app.activateIgnoringOtherApps_(True)
                 alert = AppKit.NSAlert.alloc().init()
@@ -342,6 +659,7 @@ class _MacOSTrayBackend:
             except Exception:
                 result["ok"] = True
             finally:
+                self._modal_prompt_active = False
                 done.set()
 
         if AppKit.NSThread.isMainThread():
@@ -361,7 +679,7 @@ class _MacOSTrayBackend:
 
         def _post() -> None:
             try:
-                app = AppKit.NSApp()
+                app = self._shared_app(AppKit)
                 if app is None:
                     return
                 event_type = getattr(AppKit, "NSEventTypeApplicationDefined", 15)
@@ -387,19 +705,43 @@ class _MacOSTrayBackend:
             return
 
     def cleanup(self) -> None:
-        if not self._installed and self._status_item is None:
+        if not self._installed and self._status_item is None and self._app_delegate_proxy is None:
             return
         try:
             import AppKit
+            import Foundation
             from PyObjCTools import AppHelper
         except Exception:
             return
 
         def _remove() -> None:
             try:
+                if self._app_delegate_proxy is not None:
+                    if self._observers_registered:
+                        try:
+                            ws = AppKit.NSWorkspace.sharedWorkspace()
+                            if ws is not None:
+                                ws.notificationCenter().removeObserver_(self._app_delegate_proxy)
+                        except Exception:
+                            pass
+                        try:
+                            Foundation.NSNotificationCenter.defaultCenter().removeObserver_(
+                                self._app_delegate_proxy
+                            )
+                        except Exception:
+                            pass
+                        self._observers_registered = False
+                    app = self._shared_app(AppKit)
+                    if app is not None and app.delegate() is self._app_delegate_proxy:
+                        app.setDelegate_(self._orig_app_delegate)
+                    self._app_delegate_proxy._controller = None
+                    self._app_delegate_proxy._original = None
+                    self._app_delegate_proxy = None
+                    self._orig_app_delegate = None
                 if self._status_item is not None:
                     AppKit.NSStatusBar.systemStatusBar().removeStatusItem_(self._status_item)
                     self._status_item = None
+                self._icon_image = None
                 self._menu = None
                 self._delegate = None
                 self._show_item = None
@@ -430,6 +772,7 @@ class _WindowsTrayBackend:
         on_hide: Callable[[], None],
         on_quit: Callable[[], None],
         status_provider: Callable[[], str],
+        on_installed: Callable[[], None] | None = None,
     ) -> None:
         self._window = window
         self._icon_path = Path(icon_path)
@@ -437,6 +780,7 @@ class _WindowsTrayBackend:
         self._on_hide = on_hide
         self._on_quit = on_quit
         self._status_provider = status_provider
+        self._on_installed = on_installed
         self._notify_icon: Any = None
         self._context_menu: Any = None
         self._status_item: Any = None
@@ -461,6 +805,9 @@ class _WindowsTrayBackend:
             return False
 
     def install(self) -> bool:
+        if self._installed and self._notify_icon is not None:
+            self.ensure_visible()
+            return True
         try:
             import System.Drawing as Drawing
             import System.Windows.Forms as WinForms
@@ -527,11 +874,23 @@ class _WindowsTrayBackend:
                 self._hide_item = hide_item
                 self._installed = True
                 outcome["ok"] = True
+                if callable(self._on_installed):
+                    self._on_installed()
             except Exception:
                 LOGGER.warning("windows_tray_setup_failed", exc_info=True)
 
         self._invoke_ui(_setup)
         return outcome["ok"]
+
+    def ensure_visible(self) -> None:
+        def _show_icon() -> None:
+            if self._notify_icon is not None:
+                try:
+                    self._notify_icon.Visible = True
+                except Exception:
+                    return
+
+        self._invoke_ui(_show_icon)
 
     def apply_hide_to_background(self) -> None:
         self._in_background = True
@@ -659,12 +1018,17 @@ class BackgroundTrayController:
             "on_hide": self.hide_to_background,
             "on_quit": self.request_quit,
             "status_provider": self.status_summary,
+            "on_installed": self._mark_installed,
         }
         if IS_MACOS:
             return _MacOSTrayBackend(**kwargs)
         if IS_WINDOWS:
             return _WindowsTrayBackend(**kwargs)
         return None
+
+    def _mark_installed(self) -> None:
+        with self._lock:
+            self._enabled = True
 
     @property
     def enabled(self) -> bool:
@@ -692,6 +1056,17 @@ class BackgroundTrayController:
         else:
             LOGGER.warning("tray_install_unavailable platform=%s", sys.platform)
         return ok
+
+    def ensure_ready(self) -> bool:
+        """Idempotently install the tray icon or re-assert its visibility."""
+        if self._backend is None:
+            return False
+        if not self.enabled:
+            return self.install()
+        ensure_visible = getattr(self._backend, "ensure_visible", None)
+        if callable(ensure_visible):
+            ensure_visible()
+        return True
 
     def status_summary(self) -> str:
         """Build a concise status string for the top-right / tray menu."""
