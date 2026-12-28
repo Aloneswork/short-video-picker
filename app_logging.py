@@ -215,14 +215,18 @@ def runtime_diagnostics() -> dict[str, object]:
         webview_guidance,
     )
 
-    edge = next((path for path in edge_candidates() if os.path.isfile(path)), "")
-    edge_ok = bool(edge) and os.access(edge, os.X_OK)
+    try:
+        from webview_browser import is_native_webview_available
+
+        engine_ok, engine_detail = is_native_webview_available()
+    except Exception as exc:  # noqa: BLE001 - diagnostic boundary.
+        engine_ok, engine_detail = False, type(exc).__name__
     add(
-        "Microsoft Edge",
-        edge_ok,
-        "warning" if not edge_ok else "ok",
-        _edge_version(edge) if edge_ok else "未安装",
-        "复杂作品只能使用公开分享页兜底；安装 Edge 后可提高解析覆盖率。" if not edge_ok else "",
+        "内置页面解析引擎",
+        engine_ok,
+        "ok" if engine_ok else "warning",
+        engine_detail,
+        "系统内置 WebView 不可用，复杂作品将仅使用公开分享页兜底。" if not engine_ok else "",
     )
 
     ffmpeg = find_ffmpeg()

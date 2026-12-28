@@ -459,6 +459,14 @@ class BackgroundTrayTests(unittest.TestCase):
             self.assertEqual(button.image().size().width, 18.0)
             backend._refresh_menu_state()
             self.assertEqual(backend._status_menu_item.title(), "收藏监控：后台监控中")
+            menu_titles = [
+                str(backend._menu.itemAtIndex_(i).title())
+                for i in range(backend._menu.numberOfItems())
+                if not backend._menu.itemAtIndex_(i).isSeparatorItem()
+            ]
+            self.assertNotIn("收起到后台", menu_titles)
+            self.assertEqual(menu_titles[0], "显示主窗口")
+            self.assertEqual(menu_titles[-1], "退出程序")
             backend.set_badge("2")
             self.assertEqual(button.title(), " 2")
             backend.set_badge("")

@@ -48,13 +48,12 @@ from platform_support import (
     terminate_process_tree,
 )
 from public_browser import (
-    BROWSERS,
     BROWSER_START_TIMEOUT,
     EDGE_DISABLED_FEATURES,
     _CDP,
-    _browser_user_agent,
     _free_port,
 )
+from webview_browser import NativeWebViewSession
 
 
 LOGGER = configure_logging("favorites_plugin")
@@ -1026,368 +1025,89 @@ class FavoritesPluginStore:
 
     def clear_browser_profile(self) -> None:
         with self._lock:
+            try:
+                NativeWebViewSession.clear_persistent_data(self.profile_dir)
+            except Exception:
+                LOGGER.debug("favorites_clear_webview_store_failed", exc_info=True)
             if self.profile_dir.exists():
                 shutil.rmtree(self.profile_dir, ignore_errors=True)
 
 
 class DouyinSilentBrowser:
-    """Persistent-profile Edge controller with strict silent/non-playback guards.
+    """System-native WebView controller (macOS WKWebView / Windows WebView2).
 
-    - ``headless=True`` (default for all monitoring, folder listing, and scanning):
-      runs completely hidden (``--headless=new`` + ``CREATE_NO_WINDOW``), mutes
-      audio, disables autoplay, injects media-blocking JS, and blocks video/audio
-      stream URLs at the CDP network layer.
+    - ``headless=True`` (default for all monitoring, folder listing, scanning,
+      and unfavoriting): runs in an invisible offscreen native WebView using an
+      isolated persistent cookie/storage store, with audio muted, autoplay
+      disabled, media blocked, and passive JSON API response capture.
     - ``headless=False`` (used ONLY when the user clicks "登录抖音"):
-      opens an isolated ``--app`` Edge window pointing to Douyin so the user can
-      scan QR / sign in, while still keeping ``--mute-audio`` enabled.
+      opens a clean native WebView login window sharing the exact same isolated
+      persistent store so freshly acquired login cookies are immediately visible
+      to the background monitor with zero external Edge process dependency and
+      zero macOS App Management cross-app prompts.
     """
 
     def __init__(self, profile_dir: Path, *, headless: bool = True) -> None:
         self.profile_dir = Path(profile_dir)
         self.headless = bool(headless)
-        self.port = _free_port()
-        self.base = f"http://127.0.0.1:{self.port}"
-        self.process: subprocess.Popen[bytes] | None = None
-        self._page_target_id = ""
-
-    def launch_arguments(self, browser: str, initial_url: str = "about:blank") -> list[str]:
-        # Note: Do NOT pass --autoplay-policy=document-user-gesture-required;
-        # Edge 151+ crashes immediately on startup (0x80000003) when that
-        # switch is set. Audio muting and playback suppression are enforced
-        # cleanly via --mute-audio, CDP Network.setBlockedURLs, and
-        # SILENT_NO_AUTOPLAY_SCRIPT.
-        arguments = [
-            browser,
-            f"--remote-debugging-port={self.port}",
-            f"--remote-allow-origins=http://127.0.0.1:{self.port}",
-            f"--user-data-dir={self.profile_dir}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-restore-session-state",
-            "--mute-audio",
-            "--disable-sync",
-            "--disable-background-mode",
-            "--disable-component-update",
-            "--disable-default-apps",
-            "--disable-extensions",
-            f"--disable-features={','.join(EDGE_DISABLED_FEATURES)}",
-            f"--user-agent={_browser_user_agent(browser)}",
-            "--window-size=1280,900",
-        ]
-        if not IS_WINDOWS:
-            # Keep cookie encryption consistent between interactive login and
-            # background headless scans on macOS and avoid Keychain popups.
-            arguments.append("--use-mock-keychain")
-        if self.headless:
-            arguments.extend(
-                [
-                    "--headless=new" if IS_WINDOWS else "--headless",
-                    "--disable-gpu",
-                    "--disable-background-networking",
-                ]
-            )
-            if not IS_WINDOWS:
-                arguments.append("--no-startup-window")
-            arguments.append(initial_url)
-        else:
-            if IS_WINDOWS:
-                # Prevent Edge's Windows compat-layer stub from relaunching
-                # into a detached PID and exiting the launcher process with 0.
-                arguments.append("--edge-skip-compat-layer-relaunch")
-            arguments.extend(["--hide-crash-restore-bubble", "--new-window", initial_url])
-        return arguments
-
-    def _request_json(self, path: str, method: str = "GET", timeout: float = 2.0) -> Any:
-        request = Request(f"{self.base}{path}", method=method)
-        with urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
-
-    def _cdp_browser_ws(self, timeout: float = 1.5) -> str:
-        try:
-            payload = self._request_json("/json/version", timeout=timeout)
-            return str(payload.get("webSocketDebuggerUrl") or "") if isinstance(payload, dict) else ""
-        except Exception:
-            return ""
-
-    def _terminate_orphaned_profile_browsers(self) -> None:
-        """Stop stale Edge processes still holding THIS plugin's isolated profile."""
-        resolved_profile = str(self.profile_dir.resolve())
-        profile_token = resolved_profile.lower()
-        if not profile_token or "douyin_favorites" not in profile_token:
-            return
-        if IS_WINDOWS:
-            script = (
-                "$target = $env:SVP_PROFILE_DIR.ToLowerInvariant(); "
-                "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" -ErrorAction SilentlyContinue | "
-                "Where-Object { $_.CommandLine -and $_.CommandLine.ToLowerInvariant().Contains($target) } | "
-                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-            )
-            env = dict(os.environ)
-            env["SVP_PROFILE_DIR"] = profile_token
-            try:
-                subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", script],
-                    capture_output=True,
-                    timeout=8,
-                    env=env,
-                    creationflags=CREATE_NO_WINDOW,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-            return
-        import signal
-
-        try:
-            completed = subprocess.run(
-                ["ps", "-eo", "pid=,command="],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return
-        if completed.returncode != 0:
-            return
-        current_pid = os.getpid()
-        matched_pids: list[int] = []
-        for raw_line in completed.stdout.splitlines():
-            parts = raw_line.strip().split(None, 1)
-            if len(parts) != 2:
-                continue
-            try:
-                pid = int(parts[0])
-            except ValueError:
-                continue
-            if pid == current_pid:
-                continue
-            cmdline = parts[1]
-            lowered = cmdline.lower()
-            if (
-                ("microsoft edge" in lowered or "msedge" in lowered)
-                and "--user-data-dir=" in cmdline
-                and profile_token in lowered
-            ):
-                matched_pids.append(pid)
-        for pid in matched_pids:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-        if matched_pids:
-            deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline:
-                alive = False
-                for pid in matched_pids:
-                    try:
-                        os.kill(pid, 0)
-                        alive = True
-                    except OSError:
-                        pass
-                if not alive:
-                    break
-                time.sleep(0.1)
-            for pid in matched_pids:
-                try:
-                    os.kill(pid, 0)
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
-
-    def _sanitize_crash_exit_type(self) -> None:
-        """Mark prior unclean exit as Normal so Edge does not auto-restore stale tabs."""
-        prefs_path = self.profile_dir / "Default" / "Preferences"
-        if not prefs_path.is_file():
-            return
-        try:
-            raw = prefs_path.read_text(encoding="utf-8")
-            data = json.loads(raw)
-        except Exception:
-            return
-        if not isinstance(data, dict):
-            return
-        profile_section = data.get("profile")
-        if not isinstance(profile_section, dict):
-            return
-        if profile_section.get("exit_type") == "Normal" and profile_section.get("exited_cleanly") is True:
-            return
-        profile_section["exit_type"] = "Normal"
-        profile_section["exited_cleanly"] = True
-        tmp_path = prefs_path.with_suffix(".tmp")
-        try:
-            tmp_path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-            os.replace(tmp_path, prefs_path)
-        except OSError:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        self._session: NativeWebViewSession | None = None
+        self._page_opened = False
 
     def start(self, initial_url: str = "about:blank") -> None:
-        browser = next((path for path in BROWSERS if os.path.exists(path)), "")
-        if not browser:
-            raise RuntimeError("未找到本机 Microsoft Edge，无法启动抖音收藏监控插件。")
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        # Ensure no leftover Edge process from a previous crashed/relaunch run
-        # keeps this plugin's isolated profile locked (which would cause Edge
-        # to hand off and exit 0 immediately without opening CDP).
-        self._terminate_orphaned_profile_browsers()
-        if not self.headless:
-            self._sanitize_crash_exit_type()
-        popen_kwargs: dict[str, Any] = {
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-        }
-        if IS_WINDOWS:
-            if self.headless:
-                popen_kwargs["creationflags"] = CREATE_NO_WINDOW
-        else:
-            # Isolate Edge in its own session/process group so terminating it
-            # never signals the parent desktop application.
-            popen_kwargs["start_new_session"] = True
-        self.process = subprocess.Popen(
-            self.launch_arguments(browser, initial_url=initial_url),
-            **popen_kwargs,
+        session = NativeWebViewSession(
+            headless=self.headless,
+            persistent=True,
+            profile_dir=self.profile_dir,
+            title="抖音登录 — 视频资源整理" if not self.headless else "视频资源整理",
+            width=1160 if not self.headless else 1280,
+            height=820 if not self.headless else 900,
+            mute_and_block_media=self.headless,
+            capture_url_substrings=_FAVORITES_ENDPOINTS if self.headless else (),
+            init_scripts=(SILENT_NO_AUTOPLAY_SCRIPT,),
         )
-        deadline = time.monotonic() + BROWSER_START_TIMEOUT
-        relaunch_grace_deadline: float | None = None
-        last_error = ""
-        while time.monotonic() < deadline:
-            if self._cdp_browser_ws(timeout=1.0):
-                return
-            rc = self.process.poll()
-            if rc is not None:
-                if rc == 0:
-                    # On Windows, Edge can occasionally relaunch itself into a
-                    # child PID and exit the initial stub with code 0. Keep
-                    # checking our CDP port for a short grace period before
-                    # treating exit-0 as a failure.
-                    if relaunch_grace_deadline is None:
-                        relaunch_grace_deadline = min(deadline, time.monotonic() + 8.0)
-                    elif time.monotonic() >= relaunch_grace_deadline:
-                        raise RuntimeError("插件浏览器提前退出（状态 0），且未检测到调试端口。")
-                else:
-                    raise RuntimeError(f"插件浏览器提前退出（状态 {rc}）。")
-            time.sleep(0.25)
-        detail = f"：{last_error}" if last_error else ""
-        raise RuntimeError(f"插件浏览器启动超时{detail}")
+        try:
+            session.start(initial_url=initial_url)
+        except BaseException:
+            session.close()
+            raise
+        self._session = session
+        self._page_opened = False
 
     def is_running(self) -> bool:
-        if self.process is not None and self.process.poll() is None:
-            return True
-        return bool(self._cdp_browser_ws(timeout=1.0))
+        return self._session is not None and self._session.is_running()
 
     def close(self) -> None:
-        # Prefer graceful CDP Browser.close and wait for Edge to exit on its own
-        # BEFORE sending any OS signal. Edge closes its CDP HTTP server (~50ms)
-        # while NetworkService is still flushing Default/Cookies and SQLite
-        # journals (~300-500ms); interrupting it early with SIGTERM/killpg
-        # silently drops freshly-acquired login cookies.
-        browser_ws = self._cdp_browser_ws(timeout=1.0)
-        sent_browser_close = False
-        if browser_ws and websocket is not None:
+        if self._session is not None:
             try:
-                client = _CDP(browser_ws)
-                try:
-                    client.call("Browser.close", timeout=3)
-                    sent_browser_close = True
-                finally:
-                    client.close()
-            except Exception:
-                pass
-        waited_for_process = False
-        if self.process is not None:
-            if self.process.poll() is None:
-                waited_for_process = True
-                if sent_browser_close:
-                    try:
-                        self.process.wait(timeout=12)
-                    except subprocess.TimeoutExpired:
-                        pass
-                if self.process.poll() is None:
-                    terminate_process_tree(self.process, force=False)
-                    try:
-                        self.process.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        terminate_process_tree(self.process, force=True)
-                        try:
-                            self.process.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            pass
-            self.process = None
-        if sent_browser_close and not waited_for_process:
-            # Handle detached relaunch PIDs (e.g., Windows Edge stub exiting 0):
-            # wait for CDP to drop AND profile lock markers to clear so cookies flush.
-            for _ in range(25):
-                if not self._cdp_browser_ws(timeout=0.3):
-                    break
-                time.sleep(0.15)
-            lock_markers = (
-                self.profile_dir / "RunningChromeVersion",
-                self.profile_dir / "SingletonLock",
-                self.profile_dir / "lockfile",
-            )
-            if any(os.path.lexists(marker) for marker in lock_markers):
-                flush_deadline = time.monotonic() + 4.0
-                while time.monotonic() < flush_deadline:
-                    if not any(os.path.lexists(marker) for marker in lock_markers):
-                        break
-                    time.sleep(0.15)
+                self._session.close()
+            finally:
+                self._session = None
+        self._page_opened = False
+
+    def connect_existing_page(self) -> Any:
+        """Connect to the live login WebView page (used for interactive login)."""
+        if self._session is None or not self._session.is_running():
+            raise RuntimeError("未找到可用的内置登录窗口页面。")
+        return self._session.open_client()
+
+    def open_silent_page(self) -> Any:
+        """Return a silent page client with audio muted, playback disabled, and API capture."""
+        if self._session is None or not self._session.is_running():
+            raise RuntimeError("系统内置后台 WebView 尚未启动或已关闭。")
+        if self._page_opened:
+            self._session.reset_page()
+        self._page_opened = True
+        return self._session.open_client()
+
+    def _drain_events(self, client: Any, duration: float = 0.6) -> list[dict[str, Any]]:
+        """Wait briefly for network/page activity (supports both NativeWebViewClient and CDP mocks)."""
+        if hasattr(client, "drain_captured_api_responses"):
+            if self._session is not None:
+                self._session.wait(duration)
             else:
-                time.sleep(0.8)
-        if self._cdp_browser_ws(timeout=0.5):
-            self._terminate_orphaned_profile_browsers()
-        self._page_target_id = ""
-
-    @staticmethod
-    def _rank_page_target(target: dict[str, Any]) -> tuple[int, str]:
-        url = str(target.get("url") or "").strip().lower()
-        if "douyin.com" in url and "/user/self" in url:
-            return (0, url)
-        if "douyin.com" in url or "iesdouyin.com" in url:
-            return (1, url)
-        if url.startswith(("https://", "http://")):
-            return (2, url)
-        return (3, url)
-
-    def connect_existing_page(self) -> _CDP:
-        """Connect to the primary open Douyin page target (used for interactive login)."""
-        targets = self._request_json("/json/list", timeout=3)
-        page_targets = [
-            target
-            for target in (targets if isinstance(targets, list) else [])
-            if isinstance(target, dict)
-            and target.get("type") == "page"
-            and target.get("webSocketDebuggerUrl")
-        ]
-        if not page_targets:
-            raise RuntimeError("未找到可用的浏览器页面标签。")
-        page_targets.sort(key=self._rank_page_target)
-        chosen = page_targets[0]
-        self._page_target_id = str(chosen.get("id") or "")
-        return _CDP(str(chosen["webSocketDebuggerUrl"]))
-
-    def open_silent_page(self) -> _CDP:
-        """Open a fresh page target with audio muted, playback disabled, and media blocked."""
-        target = self._request_json(
-            f"/json/new?{quote('about:blank', safe=':/?=&')}",
-            method="PUT",
-            timeout=4,
-        )
-        self._page_target_id = str(target.get("id") or "")
-        client = _CDP(str(target["webSocketDebuggerUrl"]))
-        client.call("Page.enable", timeout=6)
-        client.call("Network.enable", timeout=6)
-        client.call("Network.setBlockedURLs", {"urls": list(BLOCKED_MEDIA_PATTERNS)}, timeout=6)
-        client.call(
-            "Page.addScriptToEvaluateOnNewDocument",
-            {"source": SILENT_NO_AUTOPLAY_SCRIPT},
-            timeout=6,
-        )
-        return client
-
-    @staticmethod
-    def _drain_events(client: _CDP, duration: float = 0.6) -> list[dict[str, Any]]:
-        """Read incoming CDP events without blocking the socket for long."""
+                time.sleep(max(0.05, duration))
+            return []
         events = client.take_events()
         deadline = time.monotonic() + max(0.05, duration)
         while time.monotonic() < deadline:
@@ -1602,14 +1322,20 @@ class DouyinSilentBrowser:
 
     def _collect_network_responses(
         self,
-        client: _CDP,
+        client: Any,
         *,
         pending_requests: dict[str, str],
         captured: list[tuple[str, dict[str, Any]]],
         wait_seconds: float,
     ) -> list[tuple[str, dict[str, Any]]]:
-        """Pump CDP events and decode JSON bodies for target Douyin API endpoints."""
+        """Wait for and decode JSON bodies for target Douyin API endpoints."""
         newly_captured: list[tuple[str, dict[str, Any]]] = []
+        if hasattr(client, "drain_captured_api_responses"):
+            self._drain_events(client, duration=wait_seconds)
+            for entry in client.drain_captured_api_responses():
+                captured.append(entry)
+                newly_captured.append(entry)
+            return newly_captured
         finished_ids: list[str] = []
         for event in self._drain_events(client, duration=wait_seconds):
             method = event.get("method")

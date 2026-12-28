@@ -12,7 +12,7 @@
   </p>
 </div>
 
-> 当前发行版：**v2.12.3（Build 52）** · 完整版本更新说明见 [RELEASE_NOTES.md](RELEASE_NOTES.md)
+> 当前发行版：**v3.0.1（Build 54）** · 完整版本更新说明见 [RELEASE_NOTES.md](RELEASE_NOTES.md)
 
 ![主界面：粘贴公开抖音分享内容并解析](assets/screenshots/main-window.png)
 
@@ -27,23 +27,23 @@
 ## 核心功能
 
 ### 1. 批量解析、筛选与稳定下载
-- **多形态公开作品支持**：单批最多处理 **30** 条分享链接，支持普通视频、图集、Live 图（自动归入视频组）、`/slides/`（统一规范至官方高速可解析路由）及匿名网页可见的“限时日常”。
+- **多形态公开作品支持**：单批最多处理 **30** 条分享链接，支持普通视频、图集、Live 图（`/slides/` 与 `/note/` 优先经由系统内置 WebView 解析完整内嵌详情，自动归入视频组且保留全部动态视频）及匿名网页可见的“限时日常”。
 - **流式展示与清晰度选择**：解析结果增量流式渲染，支持按视频/图片筛选、隐藏已保存项、多码率清晰度切换（默认选最高可识别码率）以及单条失败原位重试。
 - **高并发缩略图预览**：内置本机回环预览服务（`HTTP/1.1` 长连接 + `request_queue_size = 256` + 随机令牌），前端支持懒加载与失败退避重试；无公开封面或封面拉取失败时自动调用 `ffmpeg` 截取首帧兜底。
 - **可靠保存与去重**：使用 `.part` 临时文件支持断点续传（含 `HTTP 416` 自愈与截断校验）；基于 SHA-256 判断同名文件是否真正重复，避免误覆写；自动记住上次保存目录，提供一键打开目录、取消保存与失败项批量重试。
 
 ### 2. 抖音收藏监控插件（可选 · 默认关闭）
-- **单一入口 & 随主程序启停**：入口位于顶栏右侧「收藏监控」按钮（带运行态高亮与待处理角标）。未开启时不启动任何后台线程或浏览器；开启后随主程序自动恢复监控，关闭开关或退出主程序时立即清理全部子进程。
-- **独立配置 & 全程静音禁播**：插件使用独立持久化目录，不碰用户日常浏览器。日常扫描与取消收藏均在无头 Microsoft Edge 中静默执行，并叠加 `--mute-audio`、CDP 拦截音视频流与覆写 `HTMLMediaElement.prototype.play`，绝不在前台弹窗或出声。
-- **登录态加固与服务端校验**：检测到登录成功后保留 30 秒倒计时提示，方便用户在页面开启「保存登录信息」以延长有效期（支持随时提前关闭）；关闭窗口时等待浏览器优雅落盘 Cookie，并通过服务端接口校验真实登录状态与昵称。
+- **单一入口 & 随主程序启停**：入口位于顶栏右侧「收藏监控」按钮（带运行态高亮与待处理角标）。未开启时不启动任何后台线程或内置 WebView；开启后随主程序自动恢复监控，关闭开关或退出主程序时立即清理全部会话。
+- **系统内置 WebView & 全程静音禁播**：插件完全基于系统内置 WebView（macOS 原生 `WKWebView` / Windows 原生 `WebView2`）与独立持久化存储，**无需安装或拉起外部 Microsoft Edge**，既不碰用户日常浏览器，也避免了 macOS 跨 App 权限拦截提示。日常扫描与取消收藏均在隐藏 WebView 中静默执行，并叠加原生静音/媒体拦截与覆写 `HTMLMediaElement.prototype.play`，绝不在前台弹窗或出声。
+- **登录态加固与服务端校验**：点击「登录抖音」直接弹出应用自带的原生 WebView 登录窗（自动拦截 `bitbrowser://` 等自定义协议探测），与后台静默监控实时共享同一隔离持久化存储，消灭关窗 Cookie 落盘竞态；检测到登录成功后保留 30 秒倒计时提示，方便用户在页面开启「保存登录信息」以延长有效期（支持随时提前关闭），并通过服务端接口校验真实登录状态与昵称。
 - **基点增量扫描与熔断保护**：支持选择「全部收藏」或任意自建收藏夹，点选或粘贴链接设定基点视频（始终保留用户设定基点，并内置滚动水位与未命中熔断保护，防止基点失效后误扫历史收藏）；扫描从最新一条一直读取至命中基点或列表末尾，增量保存至本机 `queue.sqlite3` 与 `pending_links.txt`。
 - **解析后清理 + 防风控取消收藏**：单次最多移交 30 条链接进入主界面解析（剩余保留），**解析成功后**自动清理「4. 新发现的收藏」对应记录并同步在后台限速取消对应收藏（失败项保留重试）；退出账号时自动清空全部扫描记录、待取消队列与基点；同时保留「5. 待取消」手动一键/单条取消与「忽略」入口。取消收藏优先调用页面原生 `window.axiosInstance`（失败回退 XHR），内置基点保护锁与 `UnfavoriteRateLimiter` 严格限速（每条 `1s + 随机 0~3s`，任意 3 秒滑动窗口内最多 3 条，遇风控立即熔断暂停）。
 - **可选后台预解析**：默认关闭（关闭时完全隐藏相关按钮），按需开启后可在后台提前解析新收藏并自动清除原分享链接。
 
 ### 3. 原生后台运行、本地记录、运行诊断与安全边界
-- **原生后台运行与托盘常驻**：点击窗口 `×` 收起到后台静默运行（macOS 隐藏 Dock 并在屏幕右上角菜单栏常驻图标，Windows 隐藏任务栏并在右下角系统托盘常驻图标）；点击 `-` 保持系统原生前台最小化；常驻图标菜单支持随时恢复窗口、查看监控状态或彻底退出程序（存在解析结果或活跃任务时二次确认）。
+- **原生后台运行与托盘常驻**：点击窗口 `×` 收起到后台静默运行（macOS 隐藏 Dock 并在屏幕右上角菜单栏常驻图标，Windows 隐藏居中任务栏图标并在右下角系统托盘常驻图标）；点击 `-` 保持系统原生前台最小化；左键状态栏/托盘图标直接唤出主窗口，右键菜单支持「显示主窗口 / 查看监控状态 / 退出程序」（存在解析结果或活跃任务时二次确认）。
 - **本地解析记录**：自动保留最近 **1000** 条解析记录，支持关键词搜索、按成功/失败筛选、一键回填输入框、单条删除、按当前筛选删除/导出或二次确认清空，以及导出 CSV（带防公式注入转义）或 TXT。
-- **运行诊断**：内置一键环境检查（Python、Pillow、WebView2 / WebKit、Microsoft Edge、ffmpeg），支持导出 UTF-8 脱敏诊断包。
+- **运行诊断**：内置一键环境检查（Python、Pillow、WebView2 / WebKit、内置页面解析引擎、ffmpeg），支持导出 UTF-8 脱敏诊断包。
 - **纵深安全设计**：前端启用 `Content-Security-Policy` 与 `no-referrer`；下载端拦截回环/链路本地地址（SSRF 防护）并过滤 Windows 保留设备名；解析子进程具备并发排空与超时看门狗。
 
 ---
@@ -52,21 +52,21 @@
 
 | 平台 | 运行要求 | 获取方式 |
 | --- | --- | --- |
-| **Windows 10 / 11（x64）** | 系统 WebView2 Runtime + Microsoft Edge | [GitHub Releases](https://github.com/Aloneswork/short-video-picker/releases/latest) 直接下载 `short-video-picker-v2.12.3-windows-x64.zip`（内置 Python 3.13、Pillow、pywebview 与 `ffmpeg.exe`） |
-| **macOS 12+（Apple Silicon / arm64）** | 系统 WebKit + Microsoft Edge（可选安装 `ffmpeg`） | 与 Windows 共用同一份源码，使用 `./build_macos_app.sh` 本地构建 `视频资源整理.app` 与 `视频资源整理-v2.12.3-macOS-arm64.zip` |
+| **Windows 10 / 11（x64）** | 系统内置 WebView2 Runtime（无需外部桌面浏览器） | [GitHub Releases](https://github.com/Aloneswork/short-video-picker/releases/latest) 直接下载 `short-video-picker-v3.0.1-windows-x64.zip`（内置 Python 3.13、Pillow、pywebview 与 `ffmpeg.exe`） |
+| **macOS 12+（Apple Silicon / arm64）** | 系统内置 WebKit / `WKWebView`（无需外部浏览器，可选安装 `ffmpeg`） | 与 Windows 共用同一份源码，使用 `./build_macos_app.sh` 本地构建 `视频资源整理.app` 与 `视频资源整理-v3.0.1-macOS-arm64.zip`（默认自动安装至 `/Applications/视频资源整理.app`） |
 
 ### Windows x64 安装说明
-1. 从 [GitHub Releases](https://github.com/Aloneswork/short-video-picker/releases/latest) 下载 `short-video-picker-v2.12.3-windows-x64.zip` 与 `SHA256SUMS.txt`。
+1. 从 [GitHub Releases](https://github.com/Aloneswork/short-video-picker/releases/latest) 下载 `short-video-picker-v3.0.1-windows-x64.zip` 与 `SHA256SUMS.txt`。
 2. （推荐）在 PowerShell 中核对校验值：
    ```powershell
-   Get-FileHash .\short-video-picker-v2.12.3-windows-x64.zip -Algorithm SHA256
+   Get-FileHash .\short-video-picker-v3.0.1-windows-x64.zip -Algorithm SHA256
    ```
 3. 解压后双击目录内的 `视频资源整理.exe` 即可运行，无需预先安装 Python 或 ffmpeg。
 4. Windows 发行包未做商业代码签名，首次启动如遇 SmartScreen 提示，核对来源与校验值后选择「更多信息 → 仍要运行」即可。
 
 ### macOS（Apple Silicon）构建与运行说明
-1. 在 Mac 上完成源码依赖安装后执行 `./build_macos_app.sh`，产物输出至 `dist.nosync/视频资源整理.app`。
-2. 拖入「应用程序」文件夹运行；产物采用 ad-hoc 临时签名，首次打开若被拦截，可在 Finder 中按住 Control 点击应用并选择「打开」。
+1. 在 Mac 上完成源码依赖安装后执行 `./build_macos_app.sh`，产物输出至 `dist.nosync/视频资源整理.app`，并在本地环境自动安装更新到 `/Applications/视频资源整理.app`（可通过 `INSTALL_TO_APPLICATIONS=0` 跳过）。
+2. 从「应用程序」打开运行；产物采用 ad-hoc 临时签名，首次打开若被拦截，可在 Finder 中按住 Control 点击应用并选择「打开」。
 
 ---
 
@@ -99,7 +99,7 @@
 | 缩略图缓存 | `%LOCALAPPDATA%\视频资源整理\cache\previews` | `~/Library/Caches/视频资源整理/previews` |
 | 收藏监控插件数据（仅开启时） | `%LOCALAPPDATA%\视频资源整理\plugins\douyin_favorites\` | `~/Library/Application Support/视频资源整理/plugins/douyin_favorites/` |
 
-- 常规解析使用的临时 Edge 配置目录位于系统临时目录，单次解析结束后即刻销毁。
+- 常规公开解析使用无痕内存会话（macOS `WKWebsiteDataStore.nonPersistentDataStore`）或临时无痕目录（Windows WebView2 `IsInPrivateModeEnabled`），单次解析结束后即刻销毁。
 - 导出的诊断包仅包含运行环境摘要和脱敏日志，不含 Cookie、浏览器配置或媒体文件。
 - 所有本地服务（界面与缩略图缓存）均仅监听随机端口的 `127.0.0.1`，不对外暴露。
 
@@ -111,16 +111,18 @@
 .
 ├── app.py / desktop.py               # 应用入口、pywebview 桌面壳与前后端桥接 API
 ├── core.py                           # 链接提取、页面解析、下载器、断点续传与历史记录
-├── public_browser.py                 # 自有轻量 CDP 客户端与公开作品页无头 Edge 渲染
+├── webview_browser.py                # 跨平台系统内置 WebView 会话引擎（macOS WKWebView / Windows WebView2）
+├── public_browser.py                 # 公开作品/Live 图解析与内置无痕 WebView 封装
 ├── parser_assistant.py               # 独立流式解析子进程
-├── platform_support.py               # Windows / macOS 平台路径、Edge/ffmpeg 发现与进程隔离
+├── tray_support.py                   # 跨平台后台常驻与系统状态栏/托盘支持
+├── platform_support.py               # Windows / macOS 平台路径、ffmpeg 发现与进程隔离
 ├── preview_cache.py                  # 本机回环缩略图缓存服务与 ffmpeg 首帧兜底
 ├── plugins/douyin_favorites.py       # 抖音收藏监控附属插件（静默扫描、队列存储与风控取消收藏）
 ├── index.html & assets/              # 模块化前端界面（app.css / app-core.js / app.js / plugin.js）
 ├── scripts/                          # 元数据同步、源码洁净度检查、ffmpeg 拉取与打包校验脚本
 ├── tests/                            # Python（pytest）与前端（node:test）自动化测试套件
 ├── build_windows_app.cmd / .ps1      # Windows x64 自包含构建入口
-├── build_macos_app.sh                # macOS arm64 自包含构建入口
+├── build_macos_app.sh                # macOS arm64 自包含构建与自动安装入口
 └── version.json                      # 版本号、Build 号与公共上限单一配置源
 ```
 
@@ -153,18 +155,18 @@ python desktop.py
 ### 运行测试与检查
 ```sh
 python -m pytest -q -p no:cacheprovider
-node --check assets/app-core.js assets/app.js assets/plugin.js
+for f in assets/app-core.js assets/app.js assets/plugin.js; do node --check "$f"; done
 node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs
 python scripts/sync_release_metadata.py --check
 ```
 
 ### 构建自包含发行包
-- **Windows x64**（输出 `dist.nosync\视频资源整理\`、`short-video-picker-v2.12.3-windows-x64.zip` 与 `SHA256SUMS.txt`）：
+- **Windows x64**（输出 `dist.nosync\视频资源整理\`、`short-video-picker-v3.0.1-windows-x64.zip` 与 `SHA256SUMS.txt`）：
   ```powershell
   .\build_windows_app.cmd
   ```
   > 如不希望内置 GPL 版 `ffmpeg.exe`，可使用 `.\build_windows_app.ps1 -SkipFfmpeg`。
-- **macOS arm64**（输出 `dist.nosync/视频资源整理.app` 与 `视频资源整理-v2.12.3-macOS-arm64.zip`）：
+- **macOS arm64**（输出 `dist.nosync/视频资源整理.app` 与 `视频资源整理-v3.0.1-macOS-arm64.zip`）：
   ```sh
   PYTHON_BIN="$PWD/.venv/bin/python" ./build_macos_app.sh
   ```

@@ -61,6 +61,7 @@ HIDDEN_IMPORTS = [
     "websocket",
     "plugins.douyin_favorites",
     "tray_support",
+    "webview_browser",
     "PIL",
     "PIL.Image",
     "PIL.AvifImagePlugin",

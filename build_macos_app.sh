@@ -14,6 +14,8 @@ SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 USE_LOCAL_VENDOR="${USE_LOCAL_VENDOR:-0}"
 SKIP_TESTS="${SKIP_TESTS:-0}"
+INSTALL_TO_APPLICATIONS="${INSTALL_TO_APPLICATIONS:-1}"
+APPLICATIONS_APP="/Applications/视频资源整理.app"
 DIST="$ROOT/dist.nosync"
 FINAL_APP="$DIST/视频资源整理.app"
 STAGING_ROOT="$ROOT/.build-staging.nosync"
@@ -44,7 +46,7 @@ ARCHIVE_NAME="视频资源整理-v${VERSION}-macOS-arm64.zip"
 ARCHIVE="$DIST/$ARCHIVE_NAME"
 CHECKSUM="$DIST/SHA256SUMS.txt"
 
-if /usr/bin/pgrep -f "$FINAL_APP/Contents/MacOS/视频资源整理" >/dev/null 2>&1; then
+if /usr/bin/pgrep -f "$FINAL_APP/Contents/MacOS/视频资源整理" >/dev/null 2>&1 || /usr/bin/pgrep -f "$APPLICATIONS_APP/Contents/MacOS/视频资源整理" >/dev/null 2>&1; then
   echo "构建已停止：请先退出正在运行的“视频资源整理”，再重新构建。" >&2
   exit 2
 fi
@@ -217,6 +219,17 @@ rm -f -- "$ARCHIVE" "$CHECKSUM"
 mv "$STAGING_ARCHIVE" "$ARCHIVE"
 mv "$STAGING_CHECKSUM" "$CHECKSUM"
 
+INSTALLED_APP_STATUS="未安装"
+if [[ "$INSTALL_TO_APPLICATIONS" == "1" && "${CI:-}" != "true" && -w "/Applications" ]]; then
+  APP_INSTALL_STAGING="/Applications/.视频资源整理.app.staging.$$"
+  rm -rf -- "$APP_INSTALL_STAGING"
+  /usr/bin/ditto "$FINAL_APP" "$APP_INSTALL_STAGING"
+  rm -rf -- "$APPLICATIONS_APP"
+  mv "$APP_INSTALL_STAGING" "$APPLICATIONS_APP"
+  /usr/bin/codesign --verify --deep --strict "$APPLICATIONS_APP"
+  INSTALLED_APP_STATUS="$APPLICATIONS_APP"
+fi
+
 if [[ "$STAGING_ROOT" != "$ROOT/.build-staging.nosync" || -L "$STAGING_ROOT" ]]; then
   echo "发布已停止：构建暂存目录最终清理校验失败。" >&2
   exit 3
@@ -224,6 +237,7 @@ fi
 rm -rf -- "$STAGING_ROOT"
 
 echo "应用：$FINAL_APP"
+echo "安装位置：$INSTALLED_APP_STATUS"
 echo "压缩包：$ARCHIVE"
 echo "校验值：$CHECKSUM"
 echo "签名：$SIGNING_DESCRIPTION"

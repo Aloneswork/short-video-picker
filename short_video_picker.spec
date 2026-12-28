@@ -55,6 +55,7 @@ HIDDEN_IMPORTS = [
     "websocket",
     "plugins.douyin_favorites",
     "tray_support",
+    "webview_browser",
     "webview.platforms.cocoa",
     "PIL",
     "PIL.Image",
@@ -153,6 +154,7 @@ app = BUNDLE(
         "CFBundleShortVersionString": str(VERSION["version"]),
         "CFBundleVersion": str(VERSION["build"]),
         "LSMinimumSystemVersion": "12.0",
+        "LSUIElement": True,
         "NSHighResolutionCapable": True,
     },
 )

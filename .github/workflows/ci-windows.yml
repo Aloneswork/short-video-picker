@@ -50,7 +50,7 @@ jobs:
           python -m py_compile `
             app.py app_config.py app_logging.py core.py desktop.py `
             parser_assistant.py preview_cache.py public_browser.py platform_support.py `
-            tray_support.py plugins/douyin_favorites.py
+            tray_support.py webview_browser.py plugins/douyin_favorites.py
 
       - name: Check JavaScript syntax
         shell: pwsh

@@ -154,13 +154,13 @@ PARSE_ERROR_CATALOG: dict[str, tuple[str, str, bool]] = {
         True,
     ),
     "BROWSER-NOT-FOUND": (
-        "未找到本地解析所需的 Microsoft Edge。",
-        "请安装或恢复 Microsoft Edge 后重新打开程序。",
+        "系统内置 WebView 组件不可用。",
+        "请确认系统内置 WebView（macOS WebKit / Windows WebView2）完整后重新打开程序。",
         False,
     ),
     "BROWSER-START": (
-        "本地解析浏览器启动失败。",
-        "请关闭残留的 Edge 后重试；若持续出现，请反馈此错误码。",
+        "系统内置 WebView 解析引擎启动失败。",
+        "请重启程序后重试；若持续出现，请反馈此错误码。",
         True,
     ),
     "BROWSER-CONNECT": (

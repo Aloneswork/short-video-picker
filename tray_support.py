@@ -303,12 +303,6 @@ class _MacOSTrayBackend:
             show_item.setTarget_(self._delegate)
             menu.addItem_(show_item)
 
-            hide_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "收起到后台", "hideWindow:", ""
-            )
-            hide_item.setTarget_(self._delegate)
-            menu.addItem_(hide_item)
-
             menu.addItem_(AppKit.NSMenuItem.separatorItem())
 
             status_item_row = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
@@ -327,7 +321,7 @@ class _MacOSTrayBackend:
 
             self._menu = menu
             self._show_item = show_item
-            self._hide_item = hide_item
+            self._hide_item = None
             self._status_menu_item = status_item_row
 
         # Keep menu detached until right-click so left-click directly restores the window.
@@ -368,20 +362,20 @@ class _MacOSTrayBackend:
             return
         self._refresh_menu_state()
         button = self._status_item.button()
-        if button is not None:
-            try:
-                import AppKit
-
-                if self._menu.respondsToSelector_("popUpMenuPositioningItem:atLocation:inView:"):
-                    point = AppKit.NSMakePoint(0.0, button.bounds().size.height + 4.0)
-                    self._menu.popUpMenuPositioningItem_atLocation_inView_(None, point, button)
-                    return
-            except Exception:
-                LOGGER.debug("macos_tray_popup_fallback", exc_info=True)
-            self._status_item.setMenu_(self._menu)
-            button.performClick_(None)
-        else:
+        if button is None:
             self._status_item.setMenu_(None)
+            return
+        # Attach menu and trigger native status-item click on the next tick so
+        # AppKit anchors the menu flush below the menu bar with zero top scroll
+        # clipping; menuDidClose_ detaches the menu so left-click keeps raising
+        # the window directly.
+        self._status_item.setMenu_(self._menu)
+        try:
+            from PyObjCTools import AppHelper
+
+            AppHelper.callAfter(button.performClick_, None)
+        except Exception:
+            button.performClick_(None)
 
     def _detach_menu_on_main(self) -> None:
         if self._status_item is not None:
@@ -977,10 +971,6 @@ class _WindowsTrayBackend:
                 show_item.Click += lambda _s, _e: self._on_show()
                 menu.Items.Add(show_item)
 
-                hide_item = WinForms.ToolStripMenuItem("收起到后台")
-                hide_item.Click += lambda _s, _e: self._on_hide()
-                menu.Items.Add(hide_item)
-
                 menu.Items.Add(WinForms.ToolStripSeparator())
 
                 status_item = WinForms.ToolStripMenuItem(f"{APP_NAME} · 运行中")
@@ -996,7 +986,6 @@ class _WindowsTrayBackend:
                 def _on_opening(_s: Any, _e: Any) -> None:
                     try:
                         status_item.Text = self._status_provider()
-                        hide_item.Enabled = not self._in_background
                     except Exception:
                         pass
 
@@ -1033,7 +1022,7 @@ class _WindowsTrayBackend:
                 self._notify_icon = notify
                 self._context_menu = menu
                 self._status_item = status_item
-                self._hide_item = hide_item
+                self._hide_item = None
                 self._installed = True
                 outcome["ok"] = True
                 if callable(self._on_installed):

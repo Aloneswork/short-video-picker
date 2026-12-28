@@ -437,13 +437,13 @@ def parse_payload(
                 if fallback is not None:
                     fallback.debug.insert(
                         0,
-                        "本地 Edge 解析器未能启动或连接，已自动改用抖音官方公开分享页。",
+                        "系统内置 WebView 解析器未能启动或连接，已自动改用抖音官方公开分享页。",
                     )
                     queue_preview(fallback)
                     return fallback
-            if "未找到独立的 Edge" in text:
+            if "未找到独立的 Edge" in text or "不支持系统内置 WebView" in text:
                 code = "BROWSER-NOT-FOUND"
-            elif "浏览器启动" in text or "浏览器提前退出" in text:
+            elif "浏览器启动" in text or "浏览器提前退出" in text or "WebView2 启动超时" in text or "WebView" in text:
                 code = "BROWSER-START"
             else:
                 code = "PARSE-UNEXPECTED"

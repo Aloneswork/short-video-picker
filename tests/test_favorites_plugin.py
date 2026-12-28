@@ -145,83 +145,68 @@ class FavoritesPluginTests(unittest.TestCase):
             finally:
                 restarted.shutdown()
 
-    def test_silent_browser_enforces_headless_mute_and_no_playback(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            profile = Path(tmp) / "profile"
-            browser = DouyinSilentBrowser(profile, headless=True)
-            args = browser.launch_arguments("msedge.exe")
-            self.assertIn("--headless=new" if IS_WINDOWS else "--headless", args)
-            self.assertIn("--mute-audio", args)
-            self.assertIn("--disable-restore-session-state", args)
-            # Edge 151+ crashes on startup if --autoplay-policy is passed.
-            self.assertFalse(any(arg.startswith("--autoplay-policy=") for arg in args))
-            self.assertTrue(any(arg.startswith(f"--user-data-dir={profile}") for arg in args))
-            self.assertIn("*douyinvod.com*", BLOCKED_MEDIA_PATTERNS)
-            self.assertIn("*.mp4*", BLOCKED_MEDIA_PATTERNS)
-            self.assertIn("HTMLMediaElement.prototype.play", SILENT_NO_AUTOPLAY_SCRIPT)
-            self.assertIn("el.muted = true", SILENT_NO_AUTOPLAY_SCRIPT)
-            self.assertIn("el.pause()", SILENT_NO_AUTOPLAY_SCRIPT)
-
-            headed = DouyinSilentBrowser(profile, headless=False)
-            headed_args = headed.launch_arguments("msedge.exe", initial_url="https://www.douyin.com/")
-            self.assertIn("--new-window", headed_args)
-            self.assertIn("https://www.douyin.com/", headed_args)
-            self.assertIn("--mute-audio", headed_args)
-            if IS_WINDOWS:
-                self.assertIn("--edge-skip-compat-layer-relaunch", headed_args)
-            else:
-                # macOS must use the same mock keychain in login and headless modes
-                # so saved Douyin cookies remain readable in background scans.
-                self.assertIn("--use-mock-keychain", args)
-                self.assertIn("--use-mock-keychain", headed_args)
-            self.assertFalse(any(arg.startswith("--autoplay-policy=") for arg in headed_args))
-
-    @unittest.skipIf(IS_WINDOWS, "POSIX process session isolation check")
-    def test_silent_browser_start_isolates_process_group_on_posix(self):
+    def test_silent_browser_configures_isolated_persistent_native_webview(self):
         from unittest.mock import MagicMock, patch
 
-        with tempfile.TemporaryDirectory() as tmp:
-            profile = Path(tmp) / "douyin_favorites" / "browser_profile"
-            browser = DouyinSilentBrowser(profile, headless=True)
-            fake_proc = MagicMock()
-            fake_proc.poll.return_value = None
-            with (
-                patch("plugins.douyin_favorites.BROWSERS", ("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",)),
-                patch("plugins.douyin_favorites.os.path.exists", return_value=True),
-                patch.object(browser, "_terminate_orphaned_profile_browsers"),
-                patch("plugins.douyin_favorites.subprocess.Popen", return_value=fake_proc) as popen_mock,
-                patch.object(browser, "_cdp_browser_ws", return_value="ws://127.0.0.1:9999/devtools/browser/test"),
-            ):
-                browser.start()
-            self.assertTrue(popen_mock.call_args.kwargs.get("start_new_session"))
+        created: list[dict] = []
 
-    def test_start_tolerates_windows_launcher_relaunch_exit_zero_when_cdp_comes_up(self):
-        from unittest.mock import MagicMock, patch
+        class _FakeSession:
+            def __init__(self, **kwargs):
+                created.append(kwargs)
+                self.started_url = ""
+                self.running = False
+                self.reset_count = 0
+
+            def start(self, initial_url="about:blank"):
+                self.started_url = initial_url
+                self.running = True
+
+            def is_running(self):
+                return self.running
+
+            def reset_page(self):
+                self.reset_count += 1
+
+            def open_client(self):
+                return MagicMock()
+
+            def close(self):
+                self.running = False
 
         with tempfile.TemporaryDirectory() as tmp:
             profile = Path(tmp) / "profile"
-            browser = DouyinSilentBrowser(profile, headless=False)
-            fake_proc = MagicMock()
-            # Launcher stub exits immediately with 0 after handing off to real Edge PID
-            fake_proc.poll.return_value = 0
-            fake_proc.returncode = 0
+            with patch("plugins.douyin_favorites.NativeWebViewSession", _FakeSession):
+                headless_browser = DouyinSilentBrowser(profile, headless=True)
+                headless_browser.start()
+                self.assertTrue(headless_browser.is_running())
+                headless_browser.open_silent_page()
+                headless_browser.open_silent_page()
+                headless_browser.close()
+                self.assertFalse(headless_browser.is_running())
 
-            cdp_responses = ["", "", "ws://127.0.0.1:9999/devtools/browser/relaunch"]
+                headed_browser = DouyinSilentBrowser(profile, headless=False)
+                headed_browser.start(initial_url="https://www.douyin.com/")
+                self.assertTrue(headed_browser.is_running())
+                headed_browser.connect_existing_page()
+                headed_browser.close()
+                self.assertFalse(headed_browser.is_running())
 
-            with (
-                patch("plugins.douyin_favorites.BROWSERS", ("msedge.exe",)),
-                patch("plugins.douyin_favorites.os.path.exists", return_value=True),
-                patch.object(browser, "_terminate_orphaned_profile_browsers"),
-                patch("plugins.douyin_favorites.subprocess.Popen", return_value=fake_proc),
-                patch.object(browser, "_cdp_browser_ws", side_effect=cdp_responses),
-            ):
-                browser.start(initial_url="https://www.douyin.com/")
-                self.assertEqual(browser.process, fake_proc)
+        self.assertEqual(len(created), 2)
+        self.assertTrue(created[0]["headless"])
+        self.assertTrue(created[0]["persistent"])
+        self.assertTrue(created[0]["mute_and_block_media"])
+        self.assertTrue(created[0]["capture_url_substrings"])
+        self.assertIn(SILENT_NO_AUTOPLAY_SCRIPT, created[0]["init_scripts"])
 
-            with patch.object(browser, "_cdp_browser_ws", return_value="ws://127.0.0.1:9999/devtools/browser/relaunch"):
-                self.assertTrue(browser.is_running())
-            with patch.object(browser, "_cdp_browser_ws", return_value=""):
-                self.assertFalse(browser.is_running())
+        self.assertFalse(created[1]["headless"])
+        self.assertTrue(created[1]["persistent"])
+        self.assertFalse(created[1]["mute_and_block_media"])
+        self.assertEqual(created[0]["profile_dir"], created[1]["profile_dir"])
+
+        self.assertIn("*douyinvod.com*", BLOCKED_MEDIA_PATTERNS)
+        self.assertIn("HTMLMediaElement.prototype.play", SILENT_NO_AUTOPLAY_SCRIPT)
+        self.assertIn("el.muted = true", SILENT_NO_AUTOPLAY_SCRIPT)
+        self.assertIn("el.pause()", SILENT_NO_AUTOPLAY_SCRIPT)
 
     def test_douyin_payload_parsing_and_clean_parseable_urls(self):
         collects_payload = {
@@ -736,108 +721,38 @@ class FavoritesPluginTests(unittest.TestCase):
             finally:
                 plugin.shutdown()
 
-    def test_close_waits_for_graceful_process_exit_before_terminating(self):
-        from unittest.mock import MagicMock, patch
+    def test_collect_network_responses_drains_native_webview_api_capture(self):
+        from unittest.mock import MagicMock
 
         with tempfile.TemporaryDirectory() as tmp:
-            browser = DouyinSilentBrowser(Path(tmp) / "profile", headless=False)
-            fake_proc = MagicMock()
-            exited = {"done": False}
-
-            def _poll():
-                return 0 if exited["done"] else None
-
-            def _wait(timeout=None):
-                exited["done"] = True
-                return 0
-
-            fake_proc.poll.side_effect = _poll
-            fake_proc.wait.side_effect = _wait
-            browser.process = fake_proc
-
-            fake_cdp = MagicMock()
-            with (
-                patch.object(browser, "_cdp_browser_ws", side_effect=["ws://127.0.0.1:9999/devtools/browser/1", ""]),
-                patch("plugins.douyin_favorites._CDP", return_value=fake_cdp),
-                patch("plugins.douyin_favorites.websocket", object()),
-                patch("plugins.douyin_favorites.terminate_process_tree") as mock_kill,
-            ):
-                browser.close()
-
-            fake_cdp.call.assert_called_once_with("Browser.close", timeout=3)
-            fake_proc.wait.assert_called_once_with(timeout=12)
-            mock_kill.assert_not_called()
-
-    def test_close_waits_for_windows_detached_relaunch_cdp_shutdown(self):
-        from unittest.mock import MagicMock, patch
-
-        with tempfile.TemporaryDirectory() as tmp:
-            browser = DouyinSilentBrowser(Path(tmp) / "profile", headless=False)
-            # Simulate Windows Edge compat stub having already exited with 0 while
-            # the relaunched detached browser PID still owns the CDP endpoint.
-            stub_proc = MagicMock()
-            stub_proc.poll.return_value = 0
-            browser.process = stub_proc
-
-            fake_cdp = MagicMock()
-            with (
-                patch.object(
-                    browser,
-                    "_cdp_browser_ws",
-                    side_effect=[
-                        "ws://127.0.0.1:9999/devtools/browser/1",  # initial connect
-                        "ws://127.0.0.1:9999/devtools/browser/1",  # still flushing
-                        "",  # CDP closed cleanly
-                        "",  # final orphan check
-                    ],
-                ),
-                patch("plugins.douyin_favorites._CDP", return_value=fake_cdp),
-                patch("plugins.douyin_favorites.websocket", object()),
-                patch("plugins.douyin_favorites.time.sleep", lambda _s: None),
-                patch.object(browser, "_terminate_orphaned_profile_browsers") as mock_orphan,
-            ):
-                browser.close()
-
-            fake_cdp.call.assert_called_once_with("Browser.close", timeout=3)
-            mock_orphan.assert_not_called()
-
-    def test_connect_existing_page_prefers_douyin_favorites_tab(self):
-        from unittest.mock import patch
-
-        with tempfile.TemporaryDirectory() as tmp:
-            browser = DouyinSilentBrowser(Path(tmp) / "profile", headless=False)
-            targets = [
-                {"id": "t1", "type": "page", "url": "edge://newtab/", "webSocketDebuggerUrl": "ws://127.0.0.1/t1"},
-                {"id": "t2", "type": "page", "url": "https://www.douyin.com/", "webSocketDebuggerUrl": "ws://127.0.0.1/t2"},
-                {
-                    "id": "t3",
-                    "type": "page",
-                    "url": "https://www.douyin.com/user/self?showTab=favorite_collection",
-                    "webSocketDebuggerUrl": "ws://127.0.0.1/t3",
-                },
+            browser = DouyinSilentBrowser(Path(tmp) / "profile", headless=True)
+            fake_client = MagicMock()
+            fake_client.drain_captured_api_responses.return_value = [
+                ("https://www.douyin.com/aweme/v1/web/collects/list/", {"status_code": 0, "collects_list": []})
             ]
-            with (
-                patch.object(browser, "_request_json", return_value=targets),
-                patch("plugins.douyin_favorites._CDP", side_effect=lambda url: url),
-            ):
-                chosen = browser.connect_existing_page()
-            self.assertEqual(chosen, "ws://127.0.0.1/t3")
-            self.assertEqual(browser._page_target_id, "t3")
-
-    def test_sanitize_crash_exit_type_resets_crashed_preferences(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            prof = Path(tmp) / "profile"
-            prefs = prof / "Default" / "Preferences"
-            prefs.parent.mkdir(parents=True, exist_ok=True)
-            prefs.write_text(
-                json.dumps({"profile": {"exit_type": "Crashed", "exited_cleanly": False}}),
-                encoding="utf-8",
+            captured: list = []
+            items = browser._collect_network_responses(
+                fake_client,
+                pending_requests={},
+                captured=captured,
+                wait_seconds=0.01,
             )
-            browser = DouyinSilentBrowser(prof, headless=False)
-            browser._sanitize_crash_exit_type()
-            updated = json.loads(prefs.read_text(encoding="utf-8"))
-            self.assertEqual(updated["profile"]["exit_type"], "Normal")
-            self.assertTrue(updated["profile"]["exited_cleanly"])
+            self.assertEqual(len(items), 1)
+            self.assertEqual(len(captured), 1)
+            self.assertIn("/collects/list/", items[0][0])
+
+    def test_clear_browser_profile_wipes_native_webview_persistent_store(self):
+        from unittest.mock import patch
+        from plugins.douyin_favorites import FavoritesPluginStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = FavoritesPluginStore(Path(tmp))
+            store.profile_dir.mkdir(parents=True, exist_ok=True)
+            (store.profile_dir / "marker.txt").write_text("x", encoding="utf-8")
+            with patch("plugins.douyin_favorites.NativeWebViewSession.clear_persistent_data") as clear_mock:
+                store.clear_browser_profile()
+            clear_mock.assert_called_once_with(store.profile_dir)
+            self.assertFalse(store.profile_dir.exists())
 
     def test_login_session_does_not_wipe_mid_login_cookies_and_accepts_confirmed_server_login(self):
         from unittest.mock import MagicMock, patch

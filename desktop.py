@@ -42,6 +42,7 @@ from platform_support import (
 from preview_cache import PREVIEW_CACHE_SCHEME, PreviewServer
 from plugins.douyin_favorites import DouyinFavoritesPlugin
 from tray_support import BackgroundTrayController
+from webview_browser import register_host_window
 
 BASE_DIR = resource_dir()
 VENDOR_DIR = BASE_DIR / "vendor"
@@ -1281,7 +1282,6 @@ def main() -> None:
     preview_server = PreviewServer()
     preview_server.start()
     api = PickerApi(preview_server=preview_server)
-    api.start_plugins()
     window = webview.create_window(
         "视频资源整理",
         url=INDEX_URL,
@@ -1315,7 +1315,9 @@ def main() -> None:
 
     def on_shown() -> None:
         _capture_main_hwnd()
+        register_host_window(window)
         tray.ensure_ready()
+        api.start_plugins()
         LOGGER.info("webview_event shown")
 
     def on_loaded() -> None:

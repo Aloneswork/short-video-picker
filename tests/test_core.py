@@ -1307,7 +1307,7 @@ class CoreTests(unittest.TestCase):
         webview_name = "Windows WebView2" if sys.platform == "win32" else "macOS WebView"
         self.assertEqual(
             {entry["name"] for entry in result["checks"]},
-            {"内置 Python", "Pillow", webview_name, "Microsoft Edge", "ffmpeg"},
+            {"内置 Python", "Pillow", webview_name, "内置页面解析引擎", "ffmpeg"},
         )
         self.assertTrue(all({"ok", "level", "detail", "guidance"} <= set(entry) for entry in result["checks"]))
 
@@ -1770,51 +1770,49 @@ class CoreTests(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["results"][0]["content_type"], "story")
-        self.assertIn("Edge", result["results"][0]["debug"][0])
+        self.assertIn("WebView", result["results"][0]["debug"][0])
 
-    def test_browser_start_tolerates_transient_debug_endpoint_failures(self):
-        with patch("public_browser._free_port", return_value=54321):
-            browser = PublicBrowser()
-        process = unittest.mock.Mock()
-        process.poll.return_value = None
-        process.pid = 54322
-        attempts = [OSError("503"), OSError("503"), {"webSocketDebuggerUrl": "ws://ready"}]
+    def test_public_browser_uses_ephemeral_native_webview_without_launching_external_edge(self):
+        created: list[dict] = []
 
+        class FakeSession:
+            def __init__(self, **kwargs):
+                created.append(kwargs)
+                self.started = False
+                self.closed = False
+                self.reset_calls = 0
+
+            def start(self, initial_url="about:blank"):
+                self.started = True
+
+            def is_running(self):
+                return self.started and not self.closed
+
+            def reset_page(self):
+                self.reset_calls += 1
+
+            def open_client(self):
+                return unittest.mock.Mock()
+
+            def close(self):
+                self.closed = True
+
+        browser = PublicBrowser()
         with (
-            patch("public_browser.os.path.exists", return_value=True),
-            patch("public_browser.subprocess.Popen", return_value=process) as popen,
-            patch("public_browser.time.sleep", return_value=None),
-            patch.object(browser, "_request_json", side_effect=attempts) as request_json,
+            patch("public_browser.cleanup_stale_browser_profiles"),
+            patch("public_browser.NativeWebViewSession", FakeSession),
+            patch("public_browser.subprocess.Popen", side_effect=AssertionError("不应拉起外部浏览器进程")),
         ):
             browser.start()
+            browser._page_client()
+            browser._page_client()
+            browser.close()
 
-        self.assertEqual(request_json.call_count, 3)
-        command = popen.call_args.args[0]
-        if sys.platform == "win32":
-            # Windows uses the new headless mode and drops macOS-only hardening.
-            for option in ("--headless=new", "--disable-sync", "--disable-background-mode"):
-                self.assertIn(option, command)
-            self.assertNotIn("--guest", command)
-            self.assertNotIn("--use-mock-keychain", command)
-        else:
-            for option in (
-                "--headless",
-                "--guest",
-                "--no-startup-window",
-                "--disable-sync",
-                "--disable-background-mode",
-                "--use-mock-keychain",
-            ):
-                self.assertIn(option, command)
-            self.assertNotIn("--headless=new", command)
-        disabled_features = next(
-            option for option in command if option.startswith("--disable-features=")
-        )
-        for feature in EDGE_DISABLED_FEATURES:
-            self.assertIn(feature, disabled_features)
-        self.assertEqual(command[-1], "about:blank")
-        browser.close()
-        self.assertFalse(browser.profile.exists())
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0]["headless"])
+        self.assertFalse(created[0]["persistent"])
+        self.assertTrue(created[0]["mute_and_block_media"])
+        self.assertIsNone(browser._session)
 
 
 
@@ -2151,26 +2149,30 @@ class PlatformSupportTests(unittest.TestCase):
         killpg_mock.assert_not_called()
         fake_proc.send_signal.assert_called_once_with(signal.SIGTERM)
 
-    @unittest.skipIf(sys.platform == "win32", "POSIX session isolation check")
-    def test_public_browser_start_isolates_process_group_on_posix(self):
+    def test_public_browser_closes_native_session_on_start_failure(self):
         from public_browser import PublicBrowser
 
+        closed = {"done": False}
+
+        class FailingSession:
+            def __init__(self, **_kwargs):
+                pass
+
+            def start(self, initial_url="about:blank"):
+                raise RuntimeError("WebView init failed")
+
+            def close(self):
+                closed["done"] = True
+
         browser = PublicBrowser()
-        fake_proc = unittest.mock.Mock()
-        fake_proc.poll.return_value = None
-        try:
-            with (
-                patch("public_browser.BROWSERS", ("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",)),
-                patch("public_browser.os.path.exists", return_value=True),
-                patch("public_browser.cleanup_stale_browser_profiles"),
-                patch("public_browser.subprocess.Popen", return_value=fake_proc) as popen_mock,
-                patch.object(browser, "_request_json", return_value={"webSocketDebuggerUrl": "ws://127.0.0.1:9222/test"}),
-            ):
+        with (
+            patch("public_browser.cleanup_stale_browser_profiles"),
+            patch("public_browser.NativeWebViewSession", FailingSession),
+        ):
+            with self.assertRaises(RuntimeError):
                 browser.start()
-            self.assertTrue(popen_mock.call_args.kwargs.get("start_new_session"))
-        finally:
-            browser.process = None
-            browser.close()
+        self.assertTrue(closed["done"])
+        self.assertIsNone(browser._session)
 
     def test_canonical_douyin_url_rewrites_www_slides_to_iesdouyin_share_route(self):
         from public_browser import _canonical_douyin_url

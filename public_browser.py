@@ -44,6 +44,7 @@ from core import (
     suggest_name,
 )
 from preview_cache import cache_preview
+from webview_browser import NativeWebViewSession
 from platform_support import (
     CREATE_NO_WINDOW,
     IS_WINDOWS,
@@ -181,149 +182,61 @@ class _CDP:
 
 
 class PublicBrowser:
+    """Ephemeral, unauthenticated system-native WebView renderer for public pages.
+
+    Uses macOS built-in ``WKWebView`` (non-persistent data store) or Windows
+    system ``WebView2`` (InPrivate temp folder) without launching any external
+    browser bundle under ``/Applications`` or ``Program Files``.
+    """
+
     def __init__(self) -> None:
-        self.port = _free_port()
-        self.base = f"http://127.0.0.1:{self.port}"
-        self.profile = Path(tempfile.mkdtemp(prefix="short-video-picker-public-"))
-        self.process: subprocess.Popen[bytes] | None = None
-        self._page_websocket_url = ""
-        self._page_target_id = ""
-
-    def _launch_arguments(self, browser: str) -> list[str]:
-        """Return the isolated headless launch command for this platform."""
-        arguments = [
-            browser,
-            f"--remote-debugging-port={self.port}",
-            f"--remote-allow-origins=http://127.0.0.1:{self.port}",
-            f"--user-data-dir={self.profile}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            # Old headless was removed in Chromium 132; the new mode exposes the
-            # same CDP surface and is what current Edge builds expect.
-            "--headless=new" if IS_WINDOWS else "--headless",
-            "--disable-sync",
-            "--disable-background-mode",
-            "--disable-background-networking",
-            "--disable-component-update",
-            "--disable-default-apps",
-            "--disable-gpu",
-            "--disable-extensions",
-            f"--disable-features={','.join(EDGE_DISABLED_FEATURES)}",
-            # Avoid announcing the isolated renderer as HeadlessChrome to
-            # public pages. This does not use or modify Google Chrome.
-            f"--user-agent={_browser_user_agent(browser)}",
-            "--window-size=1440,1000",
-        ]
-        if not IS_WINDOWS:
-            # Guest mode, the startup-window suppression and the mock keychain
-            # are macOS-specific hardening.  On Windows the throw-away profile
-            # already keeps the user's Microsoft account out of the session.
-            arguments.extend(["--guest", "--no-startup-window", "--use-mock-keychain"])
-        arguments.append("about:blank")
-        return arguments
-
-    def _request_json(self, path: str, method: str = "GET", timeout: float = 1) -> Any:
-        request = Request(f"{self.base}{path}", method=method)
-        with urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
+        self._session: NativeWebViewSession | None = None
+        self._page_opened = False
 
     def start(self) -> None:
         cleanup_stale_browser_profiles()
-        browser = next((path for path in BROWSERS if os.path.exists(path)), "")
-        if not browser:
-            raise RuntimeError("未找到独立的 Edge 解析组件。")
-        self.process = subprocess.Popen(
-            self._launch_arguments(browser),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            **child_process_options(new_group=True),
+        session = NativeWebViewSession(
+            headless=True,
+            persistent=False,
+            title="视频资源整理",
+            width=1440,
+            height=1000,
+            mute_and_block_media=True,
         )
-        deadline = time.monotonic() + BROWSER_START_TIMEOUT
-        last_error = ""
-        while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                raise RuntimeError(f"公开解析浏览器提前退出（状态 {self.process.returncode}）。")
-            try:
-                if self._request_json("/json/version").get("webSocketDebuggerUrl"):
-                    return
-            except OSError as exc:
-                last_error = str(exc)
-            time.sleep(0.25)
-        detail = f"：{last_error}" if last_error else ""
-        raise RuntimeError(f"公开解析浏览器启动超时{detail}")
+        try:
+            session.start("about:blank")
+        except BaseException:
+            session.close()
+            raise
+        self._session = session
+        self._page_opened = False
 
     def close(self) -> None:
-        if self.process is not None:
-            # The renderer spawns helper processes; stop the whole tree so no
-            # orphaned Edge keeps the throw-away profile locked.
-            terminate_process_tree(self.process, force=False)
+        if self._session is not None:
             try:
-                self.process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                terminate_process_tree(self.process, force=True)
-        self._page_websocket_url = ""
-        self._page_target_id = ""
-        # Edge helpers can briefly recreate the user-data directory after the
-        # main process has already exited.  Do not stop at the first successful
-        # rmtree: require the path to stay absent for a short grace period,
-        # otherwise termination can leave an empty profile directory behind.
-        cleanup_deadline = time.monotonic() + 5
-        absent_since: float | None = None
-        while time.monotonic() < cleanup_deadline:
-            shutil.rmtree(self.profile, ignore_errors=True)
-            if self.profile.exists():
-                absent_since = None
-            elif absent_since is None:
-                absent_since = time.monotonic()
-            elif time.monotonic() - absent_since >= 0.5:
-                break
-            time.sleep(0.1)
+                self._session.close()
+            finally:
+                self._session = None
+        self._page_opened = False
 
-    def _page_client(self) -> _CDP:
-        """Open a fresh page target while retaining this batch's cookies."""
-        # An unavailable work page can redirect itself to a recommendation after
-        # rendering its error. Reusing that target lets the old redirect race the
-        # next Page.navigate call. A fresh target isolates each work while the
-        # shared browser/profile still preserves public-page verification state.
-        if self._page_target_id:
-            try:
-                request = Request(f"{self.base}/json/close/{quote(self._page_target_id, safe='')}")
-                with urlopen(request, timeout=2) as response:
-                    response.read()
-            except Exception:
-                pass
-            self._page_target_id = ""
-            self._page_websocket_url = ""
-        last_error: Exception | None = None
-        for attempt in range(4):
-            try:
-                target = self._request_json(
-                    f"/json/new?{quote('about:blank', safe=':/?=&')}",
-                    method="PUT",
-                    timeout=4,
-                )
-                self._page_target_id = str(target.get("id") or "")
-                self._page_websocket_url = target["webSocketDebuggerUrl"]
-                return _CDP(self._page_websocket_url)
-            except Exception as exc:  # Guest startup may expose CDP before the page socket is ready.
-                last_error = exc
-                if self._page_target_id:
-                    try:
-                        request = Request(
-                            f"{self.base}/json/close/{quote(self._page_target_id, safe='')}"
-                        )
-                        with urlopen(request, timeout=2) as response:
-                            response.read()
-                    except Exception:
-                        pass
-                self._page_target_id = ""
-                self._page_websocket_url = ""
-                if attempt < 3:
-                    time.sleep(0.5)
-        raise RuntimeError(f"临时 Guest 页面连接失败：{last_error}")
+    def _wait(self, seconds: float) -> None:
+        session = getattr(self, "_session", None)
+        if session is not None:
+            session.wait(seconds)
+        else:
+            time.sleep(seconds)
+
+    def _page_client(self) -> Any:
+        """Return a clean page client, resetting any prior work page first."""
+        if self._session is None or not self._session.is_running():
+            raise RuntimeError("系统内置无头 WebView 未启动或已关闭。")
+        if self._page_opened:
+            self._session.reset_page()
+        self._page_opened = True
+        return self._session.open_client()
 
     def parse_douyin(self, source_url: str, page_url: str = "") -> ParseResult:
-        debug = ["已在后台启动隐藏渲染器（独立临时配置的 Edge，无可见窗口）读取公开页面。"]
+        debug = ["已在后台启动系统内置无头 WebView（独立无痕会话，无可见窗口）读取公开页面。"]
         expected_id_match = re.search(r"/(?:note|video|slides)/(\d+)", page_url or source_url)
         expected_id = expected_id_match.group(1) if expected_id_match else ""
         expects_video = _is_video_page_url(page_url or source_url)
@@ -339,13 +252,12 @@ class PublicBrowser:
             try:
                 client.call("Page.navigate", {"url": navigation_url}, timeout=20)
             except TimeoutError:
-                # Chromium can continue and complete navigation even when the
-                # command acknowledgement is delayed by a busy public page.
+                # Navigation can continue committing even if the call returns slowly.
                 debug.append("页面导航响应较慢，已继续等待实际页面内容。")
             # Give navigation a brief moment to commit before polling DOM state;
             # the polling loop below handles slower hydration without wasting 3s
             # on every fast work page.
-            time.sleep(0.8)
+            self._wait(0.6)
             expected_js = json.dumps(expected_id)
             expression = """
                 JSON.stringify({
@@ -383,7 +295,7 @@ class PublicBrowser:
                     evaluate_timeouts += 1
                     if evaluate_timeouts == 1:
                         debug.append("页面脚本响应较慢，已继续等待。")
-                    time.sleep(0.5)
+                    self._wait(0.4)
                     continue
                 raw = result.get("result", {}).get("value", "{}")
                 page = json.loads(raw) if isinstance(raw, str) else raw
@@ -424,10 +336,8 @@ class PublicBrowser:
                         debug.append("公开页面仍在安全校验，已自动刷新并继续等待。")
                     else:
                         debug.append("页面尚未返回目标作品，已自动刷新并继续等待。")
-                time.sleep(0.5)
+                self._wait(0.4)
         except Exception as exc:  # noqa: BLE001
-            self._page_websocket_url = ""
-            self._page_target_id = ""
             return make_parse_error(source_url, page_url or source_url, "BROWSER-READ", debug=debug, detail=str(exc))
         finally:
             client.close()

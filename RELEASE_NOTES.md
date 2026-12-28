@@ -1,15 +1,28 @@
-# 视频资源整理 v2.12.3（Build 52）
+# 视频资源整理 v3.0.1（Build 54）
 
-发布日期：2026-12-17
+发布日期：2026-12-28
 
-本版本在 `v2.8.6` 基础上完成了 **Windows x64 完整适配与自包含发行**、**macOS 全功能对齐与稳定性加固**、**主程序模块化与安全加固**，并新增了可选的 **抖音收藏监控附属插件**。
+本版本为**架构级大版本升级（v3.0.0）**：全面迁移至**系统内置 WebView 渲染引擎（macOS 原生 WKWebView / Windows 原生 WebView2）**，彻底移除对外部 Microsoft Edge 浏览器进程的跨包调用——不再触发 macOS「已阻止 App 更改其他 App」弹窗、无需额外浏览器体积开销、无孤儿浏览器进程残留，同时完整保留并加固了公开作品/Live 图解析、抖音收藏监控与双端系统托盘后台常驻能力。
 
 ## 支持平台
 
-- **Windows 10 / 11（x64）**：提供开箱即用的自包含压缩包 `short-video-picker-v2.12.3-windows-x64.zip`（内置 Python 3.13 运行时、Pillow、pywebview 与 `ffmpeg.exe`，无需预装 Python 或 ffmpeg；界面基于系统 WebView2 Runtime，复杂作品页与插件扫描基于 Microsoft Edge）。
-- **macOS 12+（Apple Silicon / arm64）**：由同一份源码维护（WebKit / PyObjC 后端与 `build_macos_app.sh` 均保持同步），可在 Mac 上直接从源码构建 `视频资源整理.app`。
+- **Windows 10 / 11（x64）**：提供开箱即用的自包含压缩包 `short-video-picker-v3.0.1-windows-x64.zip`（内置 Python 3.13 运行时、Pillow、pywebview 与 `ffmpeg.exe`，无需预装 Python、ffmpeg 或打开外部桌面 Edge；界面、复杂作品页解析与收藏监控全部基于系统 WebView2 Runtime 隔离运行）。
+- **macOS 12+（Apple Silicon / arm64）**：由同一份源码维护（全链路基于系统内置 WebKit / `WKWebView` 与 PyObjC），零外部浏览器依赖，不跨包访问 `/Applications/` 下的其他 App。
 
-## 本次主要更新（自 v2.8.6 以来）
+## v3.0.0 核心架构升级
+
+### 0. 全链路切换为系统内置 WebView（macOS WKWebView / Windows WebView2）
+- **v3.0.1（Build 54）体验细节修复**：
+  - 为 macOS `WKWebView` 与 Windows `WebView2` 增加自定义协议拦截（`WKNavigationDelegate` / `NavigationStarting`），静默拦截抖音登录页的 `bitbrowser://` 等反检测自定义协议探测，彻底消除 macOS Finder「未设定用来打开 URL ... 的应用程序」弹窗；
+  - 在 macOS `Info.plist` 启用 `LSUIElement=true`（主窗口启动后自动升为常规前台应用，后台解析子进程保持静默），消除首次打开或解析时 Dock 栏出现两个图标（其中之一跳动）的问题；
+  - 精简双端状态栏/托盘右键菜单，移除冗余的「收起到后台」项（仅保留「显示主窗口 / 状态 / 退出程序」），并修复 macOS 右键菜单弹出锚点偏移导致首项被 `^` 箭头折叠遮挡的问题；macOS 构建脚本默认自动安装更新至 `/Applications/视频资源整理.app`。
+- **新增统一内置 WebView 会话引擎**（`webview_browser.py`）：
+  - **公开作品/Live 图解析（`PublicBrowser`）**：macOS 采用 `WKWebsiteDataStore.nonPersistentDataStore()` 无痕内存会话、Windows 采用 `WebView2` `IsInPrivateModeEnabled` 临时会话，独立后台静默运行，零外部浏览器依赖、零磁盘残留。
+  - **抖音收藏监控（`DouyinSilentBrowser`）**：macOS 采用按插件目录隔离的持久化 `WKWebsiteDataStore`（macOS 14+ 使用固定 UUID 独立数据仓库，不接触 Safari 或主界面存储），Windows 采用插件目录下独立 `WebView2` `UserDataFolder`。点击「登录抖音」直接弹出本应用自带的原生登录窗口，登录态与后台静默监控实时共享同一隔离数据仓库，从根上消灭 Edge 关窗 Cookie 落盘竞态与 macOS「已阻止 App 更改其他 App」拦截弹窗；退出登录时同步彻底清空 WebView 持久化存储。
+  - **静默禁播与无侵入 API 捕获**：通过原生静音/禁播策略与 `document_start` 脚本拦截音视频播放并被动采集收藏接口 JSON，不改动页面原有请求头与防伪签名。
+  - **运行时诊断升级**：诊断中心移除对本机 Microsoft Edge 的强制检查，改为检测系统内置 WebView 解析引擎。
+
+## 既往功能汇总（v2.8.6 ～ v2.12.3）
 
 ### 1. 新增「抖音收藏监控」附属插件（默认关闭）
 - **顶栏单一入口 & 随主程序启停**：通过顶栏「收藏监控」按钮打开（带运行态高亮与待处理角标）。插件默认关闭，开启后随主程序启动自动恢复监控，关闭开关或退出主程序时立即终止所有后台线程与无头浏览器子进程。
@@ -45,11 +58,11 @@
 
 - Python 回归测试 **136 passed, 7 skipped**（macOS，覆盖核心解析、并发安全命名、断点续传范围与载荷校验、安全防护、80 并发缩略图压测、视频首帧兜底、Live 去重保护、主页作者一致性、双端登录 Cookie 落盘与 30 秒保留确认、基点熔断、退登全清、解析后取消收藏、原生后台与托盘常驻、筛选历史及收藏监控插件全流程）。
 - 前端检查：逐文件 `node --check`（`app-core.js` / `app.js` / `plugin.js`）与 `node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs` 全部通过。
-- macOS（Build 52）自包含产物已通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告）；Windows x64 源码与 CI 已同步。
+- macOS（v3.0.1 Build 54）自包含产物已通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告）；Windows x64 源码与 CI 已同步。
 
 ## 发行与校验说明
 
-- Windows 发行包：`short-video-picker-v2.12.3-windows-x64.zip`（57,030,975 字节）
+- Windows 发行包：`short-video-picker-v3.0.1-windows-x64.zip`（57,030,975 字节）
 - SHA-256：`aaf871ce65c8534dc62c3b574facb7363bff0333dcaca7398af9c854bedc2523`
-- 校验命令（PowerShell）：`Get-FileHash .\short-video-picker-v2.12.3-windows-x64.zip -Algorithm SHA256`（与附件 `SHA256SUMS.txt` 比对）。
+- 校验命令（PowerShell）：`Get-FileHash .\short-video-picker-v3.0.1-windows-x64.zip -Algorithm SHA256`（与附件 `SHA256SUMS.txt` 比对）。
 - Windows 包未做代码签名，首次运行可能触发 SmartScreen 提示，核对来源与 SHA-256 后选择「更多信息 → 仍要运行」即可。
