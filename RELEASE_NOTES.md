@@ -1,18 +1,33 @@
-# 视频资源整理 v3.0.1（Build 54）
+# 视频资源整理 v3.1.1（Build 56）
 
 发布日期：2026-12-28
 
-本版本为**架构级大版本升级（v3.0.0）**：全面迁移至**系统内置 WebView 渲染引擎（macOS 原生 WKWebView / Windows 原生 WebView2）**，彻底移除对外部 Microsoft Edge 浏览器进程的跨包调用——不再触发 macOS「已阻止 App 更改其他 App」弹窗、无需额外浏览器体积开销、无孤儿浏览器进程残留，同时完整保留并加固了公开作品/Live 图解析、抖音收藏监控与双端系统托盘后台常驻能力。
+本版本聚焦**桌面媒体工作台体验与「去 AI 味」视觉重塑**：重构收藏监控浮窗信息架构（去框套框、队列优先双视图、可视化扫描间隔）、清理主界面与素材卡片视觉噪音、升级分段筛选与自适应折叠输入栏（空态/清空时垂直置中显示），并补齐空格键 QuickLook 预览与全局快捷键工作流。
 
 ## 支持平台
 
-- **Windows 10 / 11（x64）**：提供开箱即用的自包含压缩包 `short-video-picker-v3.0.1-windows-x64.zip`（内置 Python 3.13 运行时、Pillow、pywebview 与 `ffmpeg.exe`，无需预装 Python、ffmpeg 或打开外部桌面 Edge；界面、复杂作品页解析与收藏监控全部基于系统 WebView2 Runtime 隔离运行）。
+- **Windows 10 / 11（x64）**：提供开箱即用的自包含压缩包 `short-video-picker-v3.1.1-windows-x64.zip`（内置 Python 3.13 运行时、Pillow、pywebview 与 `ffmpeg.exe`，无需预装 Python、ffmpeg 或打开外部桌面 Edge；界面、复杂作品页解析与收藏监控全部基于系统 WebView2 Runtime 隔离运行）。
 - **macOS 12+（Apple Silicon / arm64）**：由同一份源码维护（全链路基于系统内置 WebKit / `WKWebView` 与 PyObjC），零外部浏览器依赖，不跨包访问 `/Applications/` 下的其他 App。
+
+## v3.1.0 桌面媒体工作台与视觉升级
+
+### 1. 「去 AI 味」信息减噪与素材画布呼吸感
+- **顶栏极简化**：移除常驻产品副标题与独立诊断图标，收敛为低调版本号入口（`v3.1.0`），点击即可查看本机运行诊断；仅在出现提醒或异常时点亮状态提醒点。
+- **卡片角标减噪（标签只给例外）**：在已分类的「视频 / Live 图」与「图片」区块内隐藏重复的普通类型药丸，仅保留 **`Live 图`** 与保存/重复/失败等例外状态标；序号与左下角预览按钮改为悬停/聚焦时轻显，平时让缩略图干净呼吸。
+- **去掉装饰性 Emoji 与多余阴影/大圆角**：图片占位图由系统彩色 Emoji `🖼` 替换为单色极简 SVG，移除登录横幅装饰性 `✅`；统一收敛全站过度 `999px` 药丸圆角与重阴影，强化组内紧凑、组间呼吸的间距节奏。
+
+### 2. 收藏监控浮窗重构（去框套框 · 队列优先）
+- **双视图分段切换（待处理 / 监控设置）**：移除 5 层嵌套边框卡片与大段解释性文案，改用留白与极细分割线层次；账号与收藏夹就绪后打开默认直达「待处理」视图（新发现 + 待取消收藏），右上角状态栏直接提供「立即扫描」。
+- **可视化操作控件**：将常用扫描间隔升级为可视化分段胶囊（`5分 / 10分 / 30分 / 60分`）并同步支持自定义分钟数；历史记录筛选与主工具栏均统一升级为原生风格分段控制器（`全部 | 视频 | 图片`）。
+
+### 3. 态随势变工作台与桌面快捷键流
+- **空态与工作态自适应**：打开或清空后的空态时输入区在窗口内垂直水平双置中聚焦，并在收藏监控有新发现时展示一键直达快捷条；开始解析或载入预解析结果后，输入区自动收拢为紧凑单行命令条（含实时进度与一键展开/清空），将 90% 窗口面积让给素材墙。
+- **零摩擦导入与键盘流**：新增可选「粘贴即解析」开关（本地持久化）与画布全局智能粘贴；支持 **`Space` 空格键 QuickLook 预览**（悬停/聚焦卡片即看即播、预览中空格暂停/关闭）、**`⌘/Ctrl+↵`** 解析、**`⌘/Ctrl+S`** 保存、**`⌘/Ctrl+A`** 全选可见、**`⌘/Ctrl+L`** 展开聚焦输入区。
 
 ## v3.0.0 核心架构升级
 
 ### 0. 全链路切换为系统内置 WebView（macOS WKWebView / Windows WebView2）
-- **v3.0.1（Build 54）体验细节修复**：
+- **v3.1.1（Build 56）体验细节修复**：
   - 为 macOS `WKWebView` 与 Windows `WebView2` 增加自定义协议拦截（`WKNavigationDelegate` / `NavigationStarting`），静默拦截抖音登录页的 `bitbrowser://` 等反检测自定义协议探测，彻底消除 macOS Finder「未设定用来打开 URL ... 的应用程序」弹窗；
   - 在 macOS `Info.plist` 启用 `LSUIElement=true`（主窗口启动后自动升为常规前台应用，后台解析子进程保持静默），消除首次打开或解析时 Dock 栏出现两个图标（其中之一跳动）的问题；
   - 精简双端状态栏/托盘右键菜单，移除冗余的「收起到后台」项（仅保留「显示主窗口 / 状态 / 退出程序」），并修复 macOS 右键菜单弹出锚点偏移导致首项被 `^` 箭头折叠遮挡的问题；macOS 构建脚本默认自动安装更新至 `/Applications/视频资源整理.app`。
@@ -56,13 +71,12 @@
 
 ## 本版验证
 
-- Python 回归测试 **136 passed, 7 skipped**（macOS，覆盖核心解析、并发安全命名、断点续传范围与载荷校验、安全防护、80 并发缩略图压测、视频首帧兜底、Live 去重保护、主页作者一致性、双端登录 Cookie 落盘与 30 秒保留确认、基点熔断、退登全清、解析后取消收藏、原生后台与托盘常驻、筛选历史及收藏监控插件全流程）。
+- Python 回归测试 **144 passed, 7 skipped**（macOS，覆盖核心解析、内置 WebView 会话与自定义协议拦截、并发安全命名、断点续传范围与载荷校验、安全防护、80 并发缩略图压测、视频首帧兜底、Live 去重保护、主页作者一致性、双端登录 Cookie 落盘与 30 秒保留确认、基点熔断、退登全清、解析后取消收藏、原生后台与托盘常驻、筛选历史及收藏监控插件全流程）。
 - 前端检查：逐文件 `node --check`（`app-core.js` / `app.js` / `plugin.js`）与 `node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs` 全部通过。
-- macOS（v3.0.1 Build 54）自包含产物已通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告）；Windows x64 源码与 CI 已同步。
+- macOS（v3.1.1 Build 56）自包含产物已通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告），并已安装至 `/Applications/视频资源整理.app`；Windows x64 源码与 CI 已同步。
 
 ## 发行与校验说明
 
-- Windows 发行包：`short-video-picker-v3.0.1-windows-x64.zip`（57,030,975 字节）
-- SHA-256：`aaf871ce65c8534dc62c3b574facb7363bff0333dcaca7398af9c854bedc2523`
-- 校验命令（PowerShell）：`Get-FileHash .\short-video-picker-v3.0.1-windows-x64.zip -Algorithm SHA256`（与附件 `SHA256SUMS.txt` 比对）。
+- Windows 发行包：`short-video-picker-v3.1.1-windows-x64.zip`（Windows 发行构建将随 GitHub Actions 自动生成）
+- 校验命令（PowerShell）：`Get-FileHash .\short-video-picker-v3.1.1-windows-x64.zip -Algorithm SHA256`（与附件 `SHA256SUMS.txt` 比对）。
 - Windows 包未做代码签名，首次运行可能触发 SmartScreen 提示，核对来源与 SHA-256 后选择「更多信息 → 仍要运行」即可。

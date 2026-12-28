@@ -42,7 +42,19 @@ assert.deepEqual(
 );
 
 const appJs = readFileSync(new URL('../assets/app.js', import.meta.url), 'utf8');
+const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../assets/app.css', import.meta.url), 'utf8');
 assert(appJs.includes('state.results[group] = preserveItemState(rawNext, previous)'));
 assert(appJs.includes('state.results[group] = preserveItemState(merged, previous)'));
 assert(appJs.includes("$('results').innerHTML = '';"));
 assert(appJs.includes('state.results = incoming.map((result, index) => preserveItemState(result, state.results[index]))'));
+// v3.1.0 workbench & de-cluttered UI checks
+assert(html.includes('id="filter-all"'));
+assert(html.includes('id="composer-collapsed-bar"'));
+assert(html.includes('id="auto-parse-toggle"'));
+assert(html.includes('data-plugin-tab="queue"'));
+assert(html.includes('data-plugin-tab="settings"'));
+assert(html.includes('data-interval-preset="10"'));
+assert(!appJs.includes('🖼'));
+assert(appJs.includes('function triggerQuickLook()'));
+assert(css.includes('#results .media-section[data-kind] .badge.video'));

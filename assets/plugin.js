@@ -12,6 +12,8 @@
   let pollTimer = 0;
   let busyOperation = false;
   let loginDetectedNotified = false;
+  let activeTab = 'queue';
+  let userSelectedTab = false;
 
   function notify(message) {
     if (workspace().toast) workspace().toast(message);
@@ -28,10 +30,36 @@
     if (topBtn) topBtn.setAttribute('aria-expanded', val);
   }
 
-  function openPopover() {
+  function setActiveTab(tab, manual = false) {
+    activeTab = tab === 'settings' ? 'settings' : 'queue';
+    if (manual) userSelectedTab = true;
+    const queueTab = $('plugin-tab-queue');
+    const settingsTab = $('plugin-tab-settings');
+    const queuePanel = $('plugin-panel-queue');
+    const settingsPanel = $('plugin-panel-settings');
+    if (queueTab) queueTab.setAttribute('aria-selected', String(activeTab === 'queue'));
+    if (settingsTab) settingsTab.setAttribute('aria-selected', String(activeTab === 'settings'));
+    if (queuePanel) queuePanel.hidden = activeTab !== 'queue';
+    if (settingsPanel) settingsPanel.hidden = activeTab !== 'settings';
+  }
+
+  function syncIntervalPresets(minutes) {
+    const val = Number(minutes) || 10;
+    document.querySelectorAll('[data-interval-preset]').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(Number(btn.dataset.intervalPreset) === val));
+    });
+  }
+
+  function openPopover(preferredTab = null) {
     if (workspace().closeMainPopovers) workspace().closeMainPopovers();
     const popover = $('plugin-popover');
     if (!popover) return;
+    if (preferredTab) {
+      setActiveTab(preferredTab, true);
+    } else if (!userSelectedTab) {
+      const needsSetup = !pluginState || !pluginState.logged_in || !pluginState.selected_folder_id;
+      setActiveTab(needsSetup ? 'settings' : 'queue', false);
+    }
     popover.hidden = false;
     setEntryExpanded(true);
     refreshState();
@@ -61,6 +89,29 @@
     }, delay);
   }
 
+  function renderEmptyPluginDock(st) {
+    const bar = $('empty-plugin-bar');
+    const text = $('empty-plugin-text');
+    const parseBtn = $('empty-plugin-parse');
+    if (!bar || !text || !parseBtn) return;
+    const pendingCount = Number(st.pending_count) || 0;
+    const preparsedCount = Number(st.preparsed_count) || 0;
+    const totalReady = pendingCount + preparsedCount;
+    bar.hidden = totalReady <= 0;
+    if (totalReady <= 0) return;
+    if (preparsedCount > 0 && pendingCount > 0) {
+      text.textContent = `收藏监控发现 ${totalReady} 条（已预解析 ${preparsedCount} 条）`;
+      parseBtn.textContent = `打开预解析 (${preparsedCount})`;
+    } else if (preparsedCount > 0) {
+      text.textContent = `收藏监控已预解析 ${preparsedCount} 条`;
+      parseBtn.textContent = `打开筛选 (${preparsedCount})`;
+    } else {
+      const maxBatch = Math.max(1, Number((workspace().maxBatchLinks && workspace().maxBatchLinks()) || 30));
+      text.textContent = `收藏监控发现 ${pendingCount} 条新收藏`;
+      parseBtn.textContent = pendingCount > maxBatch ? `解析前 ${maxBatch} 条` : `直接解析 (${pendingCount})`;
+    }
+  }
+
   function renderTopbarButton(st) {
     const button = $('plugin-button');
     const badge = $('plugin-badge');
@@ -71,11 +122,23 @@
       button.classList.toggle('is-active', isActive);
       button.classList.toggle('has-error', hasError);
       button.title = st.enabled
-        ? `抖音收藏监控：${st.monitor_label || '运行中'}${count ? `（${count} 条待处理）` : ''}`
-        : '抖音收藏监控插件（默认关闭，点击配置）';
+        ? `收藏监控：${st.monitor_label || '运行中'}${count ? `（${count} 条待处理）` : ''}`
+        : '收藏监控（默认关闭）';
       badge.hidden = count <= 0;
       badge.textContent = count > 99 ? '99+' : String(count);
     }
+    const queueTabCount = $('plugin-tab-queue-count');
+    if (queueTabCount) {
+      const unfavCount = Array.isArray(st.unfavorite_queue) ? st.unfavorite_queue.length : (Number(st.unfavorite_count) || 0);
+      const tabTotal = count + unfavCount;
+      queueTabCount.hidden = tabTotal <= 0;
+      queueTabCount.textContent = tabTotal > 99 ? '99+' : String(tabTotal);
+    }
+    const settingsDot = $('plugin-tab-settings-dot');
+    if (settingsDot) {
+      settingsDot.hidden = !(st.enabled && (!st.logged_in || !st.selected_folder_id));
+    }
+    renderEmptyPluginDock(st);
   }
 
   function renderFolders(st) {
@@ -108,7 +171,7 @@
     if (!baselinePickerOpen || !loadedFolderVideos.length) {
       picker.hidden = true;
       picker.innerHTML = '';
-      if (loadBtn && !busyOperation) loadBtn.textContent = '选基点视频';
+      if (loadBtn && !busyOperation) loadBtn.textContent = '选基点';
       return;
     }
     if (loadBtn && !busyOperation) loadBtn.textContent = '收起列表';
@@ -155,7 +218,7 @@
     clearBtn.disabled = queue.length === 0;
 
     if (!queue.length) {
-      list.innerHTML = '<div class="plugin-queue-empty">暂无新收藏；扫描到后会自动保存，解析成功后自动清理对应记录。</div>';
+      list.innerHTML = '<div class="plugin-queue-empty">暂无新发现的收藏</div>';
       return;
     }
 
@@ -221,7 +284,7 @@
     clearBtn.disabled = count === 0 || running;
 
     if (!count) {
-      list.innerHTML = '<div class="plugin-queue-empty">暂无待取消项；解析成功后会自动在后台限速取消对应收藏，完成后自动清除。</div>';
+      list.innerHTML = '<div class="plugin-queue-empty">暂无待取消项</div>';
       return;
     }
 
@@ -285,15 +348,15 @@
       metaNode.textContent = st.status_message;
     } else if (st.enabled) {
       const parts = [];
-      if (st.last_check_at) parts.push(`上次检查：${formatHistoryTime(st.last_check_at)}`);
-      if (st.next_check_at) parts.push(`下次检查：${formatHistoryTime(st.next_check_at)}`);
+      if (st.last_check_at) parts.push(`上次 ${formatHistoryTime(st.last_check_at)}`);
+      if (st.next_check_at) parts.push(`下次 ${formatHistoryTime(st.next_check_at)}`);
       metaNode.className = '';
       metaNode.textContent = parts.length
         ? parts.join(' · ')
-        : `每隔 ${st.poll_interval_minutes || 10} 分钟在后台静默检查指定收藏夹。`;
+        : `每 ${st.poll_interval_minutes || 10} 分钟自动扫描`;
     } else {
       metaNode.className = '';
-      metaNode.textContent = '插件默认关闭；打开开关后将随主程序自动启停隐式监控。';
+      metaNode.textContent = '打开开关后自动静默扫描收藏夹';
     }
 
     const loginDetected = Boolean(st.login_in_progress && st.login_detected);
@@ -325,14 +388,16 @@
     renderFolders(st);
 
     const baselineDisplay = $('plugin-baseline-display');
-    const baselineTitle = st.baseline_aweme_id ? (st.baseline_title || '已选视频') : '未设置（首次扫描将自动以最新一条为基点）';
+    const baselineTitle = st.baseline_aweme_id ? (st.baseline_title || '已选视频') : '首次扫描自动以最新一条为准';
     baselineDisplay.textContent = baselineTitle;
     baselineDisplay.title = st.baseline_aweme_id ? baselineTitle : '';
 
     const intervalInput = $('plugin-interval-input');
+    const intervalVal = Number(st.poll_interval_minutes) || 10;
     if (document.activeElement !== intervalInput) {
-      intervalInput.value = String(st.poll_interval_minutes || 10);
+      intervalInput.value = String(intervalVal);
     }
+    syncIntervalPresets(intervalVal);
     $('plugin-auto-preparse-toggle').checked = Boolean(st.auto_preparse);
     const autoUnfav = $('plugin-auto-unfavorite-toggle');
     if (autoUnfav) autoUnfav.checked = Boolean(st.auto_unfavorite);
@@ -342,6 +407,11 @@
     $('plugin-load-videos-btn').disabled = !canScan || !st.selected_folder_id;
     $('plugin-check-now-btn').disabled = !canScan || !st.selected_folder_id || Boolean(st.checking);
     $('plugin-check-now-btn').textContent = st.checking ? '扫描中…' : '立即扫描';
+
+    if (!userSelectedTab && isOpen()) {
+      const needsSetup = !st.logged_in || !st.selected_folder_id;
+      setActiveTab(needsSetup ? 'settings' : 'queue', false);
+    }
 
     renderBaselinePicker();
     renderQueue(st);
@@ -371,6 +441,40 @@
     };
     button.addEventListener('click', togglePopover);
     $('plugin-close').addEventListener('click', closePopover);
+
+    document.querySelectorAll('[data-plugin-tab]').forEach((tabBtn) => {
+      tabBtn.addEventListener('click', () => {
+        setActiveTab(tabBtn.dataset.pluginTab, true);
+      });
+    });
+
+    if ($('empty-plugin-open')) {
+      $('empty-plugin-open').addEventListener('click', () => openPopover('queue'));
+    }
+    if ($('empty-plugin-parse')) {
+      $('empty-plugin-parse').addEventListener('click', async () => {
+        await refreshState({ includeQueues: true, silent: true });
+        if (!pluginState) return;
+        if ((Number(pluginState.preparsed_count) || 0) > 0) {
+          await loadPreparsedToWorkspace(null);
+        } else {
+          $('plugin-parse-pending-btn').click();
+        }
+      });
+    }
+
+    document.querySelectorAll('[data-interval-preset]').forEach((presetBtn) => {
+      presetBtn.addEventListener('click', async () => {
+        const value = Number(presetBtn.dataset.intervalPreset) || 10;
+        try {
+          const st = await api().plugin_update_config(value, null, null);
+          renderState(st);
+          notify(`扫描间隔已设为每 ${st.poll_interval_minutes} 分钟。`);
+        } catch (error) {
+          notify(error.message || '保存扫描间隔失败。');
+        }
+      });
+    });
 
     document.addEventListener('click', (event) => {
       if (isOpen() && !event.target.closest('#plugin-popover,#plugin-button')) {
@@ -503,7 +607,7 @@
         notify(error.message || '读取收藏夹视频失败。');
       } finally {
         busyOperation = false;
-        btn.textContent = baselinePickerOpen ? '收起列表' : '选基点视频';
+        btn.textContent = baselinePickerOpen ? '收起列表' : '选基点';
         if (pluginState) renderState(pluginState);
       }
     });

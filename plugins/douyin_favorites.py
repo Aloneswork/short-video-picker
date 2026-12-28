@@ -1260,7 +1260,7 @@ class DouyinSilentBrowser:
             if (window.__svpLoginFinishNow) return true;
             const id = '__svp_login_hold_banner';
             let bar = document.getElementById(id);
-            const msg = '✅ 已检测到抖音登录成功！建议先开启页面中的「保存登录信息」以延长登录态，完成后直接关闭此窗口即可（约 {secs} 秒后自动关闭）。';
+            const msg = '已检测到抖音登录成功！建议先开启页面中的「保存登录信息」以延长登录态，完成后直接关闭此窗口即可（约 {secs} 秒后自动关闭）。';
             if (!bar) {{
               bar = document.createElement('div');
               bar.id = id;
@@ -3095,7 +3095,7 @@ class DouyinFavoritesPlugin:
             if requeued_unfav:
                 return {
                     "new_count": 0,
-                    "message": f"暂无新增待解析视频；检测到基点上方仍有 {len(requeued_unfav)} 条未取消收藏的视频，已补入「5. 待取消」，可一键取消收藏。",
+                    "message": f"暂无新增待解析视频；检测到基点上方仍有 {len(requeued_unfav)} 条未取消收藏的视频，已补入「待取消收藏」，可一键取消收藏。",
                 }
             return {"new_count": 0, "message": "暂无新增收藏视频。"}
         finally:

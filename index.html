@@ -11,11 +11,11 @@
   <link rel="icon" href="assets/app-icon.png">
   <link rel="stylesheet" href="assets/app.css">
 </head>
-<body>
+<body class="app-empty">
   <header class="topbar">
     <div class="brand"><img src="assets/app-icon.png" alt=""><span>视频<b>整理</b>器</span></div>
     <div class="topbar-actions">
-      <button class="history-button plugin-button" id="plugin-button" type="button" aria-label="抖音收藏监控插件" aria-expanded="false" aria-controls="plugin-popover" title="抖音收藏监控插件（默认关闭）">
+      <button class="history-button plugin-button" id="plugin-button" type="button" aria-label="抖音收藏监控" aria-expanded="false" aria-controls="plugin-popover" title="抖音收藏监控（默认关闭）">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
         <span class="plugin-button-label">收藏监控</span>
         <span class="plugin-badge" id="plugin-badge" hidden>0</span>
@@ -23,121 +23,146 @@
       <button class="history-button" id="history-button" type="button" aria-label="查看解析记录" aria-expanded="false" aria-controls="history-popover" title="解析记录">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 7v5l3 2"/></svg>
       </button>
-      <button class="history-button diagnostics-button" id="diagnostics-button" type="button" aria-label="查看运行诊断" aria-expanded="false" aria-controls="runtime-popover" title="运行诊断">●</button>
-      <span class="topbar-hint" id="runtime-version">抖音素材批量解析 · 本地保存</span>
+      <button class="history-button diagnostics-button" id="diagnostics-button" type="button" aria-label="查看运行诊断" aria-expanded="false" aria-controls="runtime-popover" title="运行环境正常，点击查看诊断">
+        <span class="diag-dot" id="diagnostics-dot" aria-hidden="true"></span>
+        <span class="topbar-version" id="runtime-version">v3.1.1</span>
+      </button>
     </div>
   </header>
-  <aside class="plugin-popover" id="plugin-popover" role="dialog" aria-label="抖音收藏监控插件" hidden>
+
+  <aside class="plugin-popover" id="plugin-popover" role="dialog" aria-label="抖音收藏监控" hidden>
     <div class="history-head plugin-head">
       <div class="history-head-copy">
-        <strong>抖音收藏监控插件</strong>
-        <span>随主程序开关 · 后台隐式静音运行</span>
+        <strong>收藏监控</strong>
       </div>
       <div class="plugin-head-controls">
-        <label class="plugin-switch" title="开启或关闭抖音收藏夹自动监控（默认关闭）">
+        <label class="plugin-switch" title="开启后随主程序自动后台静默监控抖音收藏夹">
           <input id="plugin-enabled-toggle" type="checkbox">
           <span class="plugin-switch-track" aria-hidden="true"></span>
           <span id="plugin-enabled-label">关闭</span>
         </label>
-        <button class="history-close" id="plugin-close" type="button" aria-label="关闭收藏监控插件">×</button>
+        <button class="history-close" id="plugin-close" type="button" aria-label="关闭收藏监控">×</button>
       </div>
     </div>
+
     <div class="plugin-status-banner" id="plugin-status-banner">
       <span class="plugin-status-dot" id="plugin-status-dot" aria-hidden="true"></span>
       <div class="plugin-status-copy">
-        <strong id="plugin-status-label">未开启（默认关闭）</strong>
-        <span id="plugin-status-meta">打开开关并登录抖音后，每隔 10 分钟隐式扫描指定收藏夹新增视频。</span>
+        <strong id="plugin-status-label">未开启</strong>
+        <span id="plugin-status-meta">打开开关并登录抖音后开始自动扫描</span>
+      </div>
+      <button class="button light plugin-scan-btn" id="plugin-check-now-btn" type="button">立即扫描</button>
+    </div>
+
+    <div class="plugin-tabs-bar" role="tablist" aria-label="收藏监控视图">
+      <div class="segmented plugin-tabs">
+        <button class="segmented-btn" id="plugin-tab-queue" type="button" role="tab" data-plugin-tab="queue" aria-selected="true">
+          <span>待处理</span>
+          <span class="tab-count" id="plugin-tab-queue-count" hidden>0</span>
+        </button>
+        <button class="segmented-btn" id="plugin-tab-settings" type="button" role="tab" data-plugin-tab="settings" aria-selected="false">
+          <span>监控设置</span>
+          <span class="tab-dot" id="plugin-tab-settings-dot" hidden aria-hidden="true"></span>
+        </button>
       </div>
     </div>
+
     <div class="plugin-body">
-      <section class="plugin-section">
-        <div class="plugin-section-head">
-          <strong>1. 抖音账号</strong>
-          <span class="plugin-chip" id="plugin-account-status">未登录</span>
-        </div>
-        <p class="plugin-hint">登录态仅保存在插件独立目录；扫描全程无头静音并拦截视频流，不会在前台打开抖音或播放声音。</p>
-        <div class="plugin-row">
-          <button class="button primary" id="plugin-login-btn" type="button">登录抖音</button>
-          <button class="button light" id="plugin-verify-login-btn" type="button" title="静默检测本地保存的抖音登录状态并读取收藏夹">检测登录状态</button>
-          <button class="button light" id="plugin-cancel-login-btn" type="button" hidden>关闭登录窗</button>
-          <button class="button ghost" id="plugin-logout-btn" type="button" hidden>退出登录</button>
-        </div>
-      </section>
-
-      <section class="plugin-section">
-        <div class="plugin-section-head">
-          <strong>2. 指定收藏夹与基点视频</strong>
-          <button class="history-mini-btn" id="plugin-refresh-folders-btn" type="button">刷新收藏夹</button>
-        </div>
-        <div class="plugin-row">
-          <select class="plugin-select" id="plugin-folder-select" aria-label="选择要监控的抖音收藏夹">
-            <option value="">请先登录后刷新收藏夹…</option>
-          </select>
-        </div>
-        <div class="plugin-baseline-box">
-          <div class="plugin-baseline-current">
-            <span class="plugin-baseline-label">当前基点：</span>
-            <strong class="plugin-baseline-name" id="plugin-baseline-display">未设置（首次扫描将自动以最新一条为基点）</strong>
+      <div class="plugin-panel" id="plugin-panel-queue" role="tabpanel" aria-labelledby="plugin-tab-queue">
+        <section class="plugin-section plugin-queue-section">
+          <div class="plugin-section-head">
+            <strong>新发现</strong>
+            <span class="plugin-queue-summary" id="plugin-queue-summary">待解析 0 条</span>
           </div>
-          <div class="plugin-row plugin-baseline-manual">
-            <input class="plugin-input" id="plugin-baseline-input" type="text" placeholder="或粘贴基点视频链接 / ID" aria-label="手动输入基点视频链接或ID">
-            <button class="button light" id="plugin-set-baseline-btn" type="button">设为基点</button>
-            <button class="button light" id="plugin-load-videos-btn" type="button">选基点视频</button>
+          <div class="plugin-queue-actions">
+            <button class="button primary" id="plugin-parse-pending-btn" type="button" hidden>解析全部</button>
+            <button class="button primary" id="plugin-load-preparsed-btn" type="button" hidden>打开预解析</button>
+            <button class="button light" id="plugin-preparse-pending-btn" type="button" hidden>预解析</button>
+            <button class="button ghost" id="plugin-clear-queue-btn" type="button" disabled>清空</button>
           </div>
-          <div class="plugin-baseline-picker" id="plugin-baseline-picker" hidden></div>
-        </div>
-      </section>
+          <div class="plugin-queue-list" id="plugin-queue-list" role="list"></div>
+        </section>
 
-      <section class="plugin-section">
-        <div class="plugin-section-head">
-          <strong>3. 监控与后续动作</strong>
-        </div>
-        <div class="plugin-settings-stack">
-          <label class="plugin-inline-field">
-            <span>每隔</span>
-            <input class="plugin-number" id="plugin-interval-input" type="number" min="1" max="1440" value="10">
-            <span>分钟自动扫描一次</span>
-          </label>
-          <label class="plugin-check-field" title="勾选后将在后台提前解析新收藏，关闭后隐藏预解析按钮">
-            <input id="plugin-auto-preparse-toggle" type="checkbox">
-            <span>后台预解析</span>
-          </label>
-          <p class="plugin-hint">解析成功后自动清理新增记录并在后台限速取消对应收藏（每条 1~4 秒，3 秒内最多 3 条），不改动基点视频。</p>
-        </div>
-        <div class="plugin-row">
-          <button class="button light" id="plugin-check-now-btn" type="button">立即扫描</button>
-          <button class="button ghost" id="plugin-open-dir-btn" type="button">数据目录</button>
-        </div>
-      </section>
+        <section class="plugin-section plugin-unfavorite-section" id="plugin-unfavorite-section">
+          <div class="plugin-section-head">
+            <strong>待取消收藏</strong>
+            <span class="plugin-queue-summary" id="plugin-unfavorite-summary">0 条</span>
+          </div>
+          <div class="plugin-queue-actions">
+            <button class="button danger" id="plugin-unfavorite-now-btn" type="button" disabled>一键取消收藏</button>
+            <button class="button light" id="plugin-stop-unfavorite-btn" type="button" hidden>停止</button>
+            <button class="button ghost" id="plugin-clear-unfavorite-btn" type="button" disabled>清空</button>
+          </div>
+          <div class="plugin-queue-list" id="plugin-unfavorite-list" role="list"></div>
+        </section>
+      </div>
 
-      <section class="plugin-section plugin-queue-section">
-        <div class="plugin-section-head">
-          <strong>4. 新发现的收藏</strong>
-          <span class="plugin-queue-summary" id="plugin-queue-summary">待解析 0 条</span>
-        </div>
-        <div class="plugin-queue-actions">
-          <button class="button primary" id="plugin-parse-pending-btn" type="button" hidden>解析全部</button>
-          <button class="button primary" id="plugin-load-preparsed-btn" type="button" hidden>打开预解析</button>
-          <button class="button light" id="plugin-preparse-pending-btn" type="button" hidden>预解析</button>
-          <button class="button ghost" id="plugin-clear-queue-btn" type="button" disabled>清空</button>
-        </div>
-        <div class="plugin-queue-list" id="plugin-queue-list" role="list"></div>
-      </section>
+      <div class="plugin-panel" id="plugin-panel-settings" role="tabpanel" aria-labelledby="plugin-tab-settings" hidden>
+        <section class="plugin-section">
+          <div class="plugin-section-head">
+            <strong title="登录态保存在独立隔离目录，后台静默运行不播声音">抖音账号</strong>
+            <span class="plugin-chip" id="plugin-account-status">未登录</span>
+          </div>
+          <div class="plugin-row">
+            <button class="button primary" id="plugin-login-btn" type="button">登录抖音</button>
+            <button class="button light" id="plugin-verify-login-btn" type="button" title="静默检测本地保存的抖音登录状态并读取收藏夹">检测登录状态</button>
+            <button class="button light" id="plugin-cancel-login-btn" type="button" hidden>关闭登录窗</button>
+            <button class="button ghost" id="plugin-logout-btn" type="button" hidden>退出登录</button>
+          </div>
+        </section>
 
-      <section class="plugin-section plugin-unfavorite-section" id="plugin-unfavorite-section">
-        <div class="plugin-section-head">
-          <strong>5. 待取消</strong>
-          <span class="plugin-queue-summary" id="plugin-unfavorite-summary">0 条</span>
-        </div>
-        <div class="plugin-queue-actions">
-          <button class="button danger" id="plugin-unfavorite-now-btn" type="button" disabled>一键取消收藏</button>
-          <button class="button light" id="plugin-stop-unfavorite-btn" type="button" hidden>停止</button>
-          <button class="button ghost" id="plugin-clear-unfavorite-btn" type="button" disabled>清空</button>
-        </div>
-        <div class="plugin-queue-list" id="plugin-unfavorite-list" role="list"></div>
-      </section>
+        <section class="plugin-section">
+          <div class="plugin-section-head">
+            <strong>收藏夹与基点</strong>
+            <button class="history-mini-btn" id="plugin-refresh-folders-btn" type="button">刷新收藏夹</button>
+          </div>
+          <div class="plugin-row">
+            <select class="plugin-select" id="plugin-folder-select" aria-label="选择要监控的抖音收藏夹">
+              <option value="">请先登录后刷新收藏夹…</option>
+            </select>
+          </div>
+          <div class="plugin-baseline-box">
+            <div class="plugin-baseline-current">
+              <span class="plugin-baseline-label">基点</span>
+              <strong class="plugin-baseline-name" id="plugin-baseline-display">首次扫描自动以最新一条为准</strong>
+            </div>
+            <div class="plugin-row plugin-baseline-manual">
+              <input class="plugin-input" id="plugin-baseline-input" type="text" placeholder="粘贴基点链接或 ID" aria-label="手动输入基点视频链接或ID">
+              <button class="button light" id="plugin-set-baseline-btn" type="button">设为基点</button>
+              <button class="button light" id="plugin-load-videos-btn" type="button">选基点</button>
+            </div>
+            <div class="plugin-baseline-picker" id="plugin-baseline-picker" hidden></div>
+          </div>
+        </section>
+
+        <section class="plugin-section">
+          <div class="plugin-section-head">
+            <strong>扫描频率与选项</strong>
+            <button class="history-mini-btn" id="plugin-open-dir-btn" type="button" title="打开插件本地数据目录">数据目录</button>
+          </div>
+          <div class="plugin-settings-stack">
+            <div class="plugin-interval-row">
+              <div class="segmented interval-presets" role="group" aria-label="常用扫描间隔">
+                <button class="segmented-btn" type="button" data-interval-preset="5" aria-pressed="false">5分</button>
+                <button class="segmented-btn" type="button" data-interval-preset="10" aria-pressed="true">10分</button>
+                <button class="segmented-btn" type="button" data-interval-preset="30" aria-pressed="false">30分</button>
+                <button class="segmented-btn" type="button" data-interval-preset="60" aria-pressed="false">60分</button>
+              </div>
+              <label class="plugin-inline-field" title="自定义扫描间隔（1~1440 分钟）">
+                <input class="plugin-number" id="plugin-interval-input" type="number" min="1" max="1440" value="10" aria-label="自定义扫描分钟数">
+                <span>分钟</span>
+              </label>
+            </div>
+            <label class="plugin-check-field" title="勾选后将在后台提前解析新收藏，关闭后隐藏预解析按钮">
+              <input id="plugin-auto-preparse-toggle" type="checkbox">
+              <span>后台预解析</span>
+            </label>
+          </div>
+        </section>
+      </div>
     </div>
   </aside>
+
   <aside class="history-popover" id="history-popover" role="dialog" aria-label="解析记录" hidden>
     <div class="history-head">
       <div class="history-head-copy"><strong>解析记录</strong><span id="history-limit-copy">保存在本机</span></div>
@@ -149,72 +174,117 @@
         <input class="history-search" id="history-search" type="search" autocomplete="off" placeholder="搜索文案或作者" aria-label="搜索解析文案或作者">
       </label>
       <div class="history-filters" role="group" aria-label="按解析结果筛选">
-        <button class="history-filter" type="button" data-history-filter="all" aria-pressed="true">全部</button>
-        <button class="history-filter" type="button" data-history-filter="success" aria-pressed="false">成功</button>
-        <button class="history-filter" type="button" data-history-filter="failed" aria-pressed="false">失败</button>
+        <div class="segmented history-segmented">
+          <button class="segmented-btn history-filter" type="button" data-history-filter="all" aria-pressed="true">全部</button>
+          <button class="segmented-btn history-filter" type="button" data-history-filter="success" aria-pressed="false">成功</button>
+          <button class="segmented-btn history-filter" type="button" data-history-filter="failed" aria-pressed="false">失败</button>
+        </div>
         <span class="history-count" id="history-count"></span>
       </div>
     </div>
     <div class="history-list" id="history-list" role="list"></div>
     <div class="history-footer">
-      <span>点击链接可复制</span>
+      <span>点链接复制</span>
       <button class="button ghost" id="clear-history" type="button">清空</button>
-      <button class="button ghost" id="export-history-csv" type="button">导出 CSV</button>
-      <button class="button ghost" id="export-history-txt" type="button">导出 TXT</button>
+      <button class="button ghost" id="export-history-csv" type="button">CSV</button>
+      <button class="button ghost" id="export-history-txt" type="button">TXT</button>
     </div>
   </aside>
+
   <aside class="runtime-popover" id="runtime-popover" role="dialog" aria-label="运行诊断" hidden>
-    <div class="history-head"><div class="history-head-copy"><strong>运行诊断</strong><span>仅检查本机组件，不上传任何数据</span></div><button class="history-close" id="runtime-close" type="button" aria-label="关闭运行诊断">×</button></div>
+    <div class="history-head">
+      <div class="history-head-copy"><strong>运行诊断</strong><span>仅检查本机组件</span></div>
+      <button class="history-close" id="runtime-close" type="button" aria-label="关闭运行诊断">×</button>
+    </div>
     <div class="runtime-summary" id="runtime-summary"></div>
     <div class="runtime-list" id="runtime-list"></div>
-    <div class="runtime-actions"><button class="button light" id="refresh-diagnostics" type="button">重新检查</button><button class="button primary" id="export-diagnostics" type="button">导出诊断包</button></div>
+    <div class="runtime-actions">
+      <button class="button light" id="refresh-diagnostics" type="button">重新检查</button>
+      <button class="button primary" id="export-diagnostics" type="button">导出诊断包</button>
+    </div>
   </aside>
+
   <main>
     <section class="hero" id="hero" hidden aria-hidden="true"></section>
     <section class="composer" id="composer" aria-label="链接输入区">
-      <div class="composer-head">
-        <span class="composer-title">粘贴抖音分享内容</span>
-        <span class="composer-meta">
-          <span class="link-count" id="link-count" role="status" aria-live="polite">0 条链接</span>
-          <label class="profile-toggle" title="会把一个公开主页链接发送给 api.s0o1.com"><input id="profile-mode" type="checkbox" aria-describedby="profile-disclosure">第三方主页</label>
-          <span class="composer-note" id="batch-note">无需登录</span>
-        </span>
-      </div>
-      <textarea id="links" placeholder="粘贴抖音作品分享链接。每行一个，或直接粘贴整段分享内容。" aria-label="抖音分享链接输入"></textarea>
-      <div class="profile-disclosure" id="profile-disclosure" hidden>该模式每次处理一个公开主页；主页链接会发送给 XiaoT API，并暴露当前网络 IP。程序不会发送 Cookie。第三方接口不提供作品总数，结果可能不完整。</div>
-      <div class="composer-actions">
-        <span class="parse-state" id="parse-state" role="status" aria-live="polite" hidden>
-          <span class="dot" aria-hidden="true"></span>
-          <span class="parse-copy" id="parse-copy">正在准备解析…</span>
-          <span class="parse-progress" aria-hidden="true"><span class="parse-progress-fill" id="parse-progress-fill"></span></span>
-        </span>
-        <div class="actions">
-          <button class="button light" id="clear">清空</button>
-          <button class="button light" id="paste">粘贴</button>
-          <button class="button danger" id="cancel-parse" hidden>终止解析</button>
-          <button class="button primary" id="parse">解析链接</button>
+      <div class="composer-collapsed-bar" id="composer-collapsed-bar" hidden>
+        <div class="composer-collapsed-left">
+          <span class="parse-state" id="parse-state-compact" role="status" aria-live="polite" hidden>
+            <span class="dot" aria-hidden="true"></span>
+            <span class="parse-copy" id="parse-copy-compact">正在准备解析…</span>
+            <span class="parse-progress" aria-hidden="true"><span class="parse-progress-fill" id="parse-progress-fill-compact"></span></span>
+          </span>
+          <span class="composer-collapsed-summary" id="composer-collapsed-summary">已载入解析结果</span>
         </div>
+        <div class="composer-collapsed-actions">
+          <button class="button danger" id="cancel-parse-compact" type="button" hidden>终止解析</button>
+          <button class="button light" id="expand-composer" type="button">新建 / 展开输入</button>
+          <button class="button ghost" id="clear-compact" type="button">清空</button>
+        </div>
+      </div>
+
+      <div class="composer-expanded" id="composer-expanded">
+        <div class="composer-head">
+          <span class="composer-title">抖音链接</span>
+          <span class="composer-meta">
+            <span class="link-count" id="link-count" role="status" aria-live="polite">0 条</span>
+            <label class="profile-toggle" title="粘贴文本后自动触发解析"><input id="auto-parse-toggle" type="checkbox">粘贴即解析</label>
+            <label class="profile-toggle" title="会把一个公开主页链接发送给 api.s0o1.com"><input id="profile-mode" type="checkbox" aria-describedby="profile-disclosure">第三方主页</label>
+            <span class="composer-note" id="batch-note">无需登录</span>
+            <button class="composer-collapse-btn" id="collapse-composer" type="button" hidden title="收起输入区，专注筛选素材">收起</button>
+          </span>
+        </div>
+        <textarea id="links" placeholder="粘贴抖音分享链接或整段文案，支持批量多行…" aria-label="抖音分享链接输入"></textarea>
+        <div class="profile-disclosure" id="profile-disclosure" hidden>该模式每次处理一个公开主页；主页链接会发送给 XiaoT API，并暴露当前网络 IP（不发送 Cookie），第三方接口不提供作品总数。</div>
+        <div class="composer-actions">
+          <span class="parse-state" id="parse-state" role="status" aria-live="polite" hidden>
+            <span class="dot" aria-hidden="true"></span>
+            <span class="parse-copy" id="parse-copy">正在准备解析…</span>
+            <span class="parse-progress" aria-hidden="true"><span class="parse-progress-fill" id="parse-progress-fill"></span></span>
+          </span>
+          <div class="actions">
+            <button class="button ghost" id="clear" type="button">清空</button>
+            <button class="button light" id="paste" type="button">粘贴</button>
+            <button class="button danger" id="cancel-parse" type="button" hidden>终止解析</button>
+            <button class="button primary" id="parse" type="button">解析链接</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="empty-dock" id="empty-dock" aria-label="快捷入口">
+      <div class="empty-plugin-bar" id="empty-plugin-bar" hidden>
+        <span class="empty-plugin-dot" aria-hidden="true"></span>
+        <span class="empty-plugin-text" id="empty-plugin-text">收藏监控有新内容</span>
+        <button class="button light" id="empty-plugin-open" type="button">查看队列</button>
+        <button class="button primary" id="empty-plugin-parse" type="button">直接解析</button>
+      </div>
+      <div class="shortcut-strip" id="shortcut-strip" aria-hidden="true">
+        <span><kbd data-mod-key>⌘</kbd><kbd>↵</kbd> 解析</span>
+        <span><kbd>Space</kbd> 预览</span>
+        <span><kbd data-mod-key>⌘</kbd><kbd>S</kbd> 保存</span>
       </div>
     </section>
 
     <section class="workspace" id="workspace" hidden aria-label="解析结果区">
       <div class="workspace-head">
-        <div>
-          <h2>解析结果</h2>
-          <p>Live 图归入视频组，纯静态图片单独归类。点击卡片即可选中。</p>
-        </div>
+        <h2>解析结果</h2>
         <span class="summary" id="summary"></span>
       </div>
 
-      <div class="toolbar" role="toolbar" aria-label="批量选择工具">
-        <span class="toolbar-label">选择</span>
-        <button class="button ghost" id="sel-all">全选</button>
-        <button class="button ghost" id="sel-none">取消全选</button>
-        <button class="button ghost" id="sel-invert">反选</button>
+      <div class="toolbar" role="toolbar" aria-label="筛选与选择工具">
+        <div class="segmented filter-segmented" role="group" aria-label="按素材类型筛选">
+          <button class="segmented-btn" id="filter-all" type="button" aria-pressed="true">全部</button>
+          <button class="segmented-btn" id="filter-video" type="button" aria-pressed="false">视频</button>
+          <button class="segmented-btn" id="filter-image" type="button" aria-pressed="false">图片</button>
+        </div>
+        <button class="button ghost filter-toggle" id="hide-saved" type="button" aria-pressed="false">隐藏已保存</button>
         <span class="sep" aria-hidden="true"></span>
-        <button class="button ghost" id="filter-video" aria-pressed="false">只看视频</button>
-        <button class="button ghost" id="filter-image" aria-pressed="false">只看图片</button>
-        <button class="button ghost" id="hide-saved" aria-pressed="false">隐藏已保存</button>
+        <div class="toolbar-select-group" role="group" aria-label="批量勾选">
+          <button class="button ghost" id="sel-all" type="button">全选</button>
+          <button class="button ghost" id="sel-none" type="button">取消</button>
+          <button class="button ghost" id="sel-invert" type="button">反选</button>
+        </div>
         <span class="sel-count" id="sel-count"></span>
       </div>
 
@@ -242,6 +312,7 @@
       </details>
     </section>
   </main>
+
   <button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V6"/><path d="m6 12 6-6 6 6"/></svg>
   </button>

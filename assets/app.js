@@ -24,7 +24,11 @@ let state = {
   maxBatchLinks: 1,
   historyLimit: 1,
   lastDownloadJobId: '',
+  composerCollapsed: false,
 };
+
+const AUTO_PARSE_STORAGE_KEY = 'svp_auto_parse_on_paste';
+const IMAGE_FALLBACK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="m21 15-4.5-4.5a1.5 1.5 0 0 0-2.1 0L6 19"/></svg>';
 
 const $ = (id) => document.getElementById(id);
 const api = () => window.pywebview && window.pywebview.api;
@@ -38,6 +42,49 @@ let previewCurrentRef = null;
 let hoverTimer = 0;
 let hoverCard = null;
 let hoverVideo = null;
+let pointerCard = null;
+
+function readAutoParsePref() {
+  try {
+    return window.localStorage && window.localStorage.getItem(AUTO_PARSE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeAutoParsePref(enabled) {
+  try {
+    if (window.localStorage) window.localStorage.setItem(AUTO_PARSE_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {}
+}
+
+function syncComposerLayout() {
+  const hasWork = state.results.length > 0 || state.parseInProgress;
+  document.body.classList.toggle('app-empty', !hasWork);
+  const collapsed = Boolean(hasWork && state.composerCollapsed);
+  const bar = $('composer-collapsed-bar');
+  const expanded = $('composer-expanded');
+  const collapseBtn = $('collapse-composer');
+  if (bar) bar.hidden = !collapsed;
+  if (expanded) expanded.hidden = collapsed;
+  if (collapseBtn) collapseBtn.hidden = !hasWork;
+  const summary = $('composer-collapsed-summary');
+  if (summary) {
+    summary.hidden = state.parseInProgress;
+    if (!state.parseInProgress) {
+      const total = state.results.reduce((sum, r) => sum + r.items.length, 0);
+      const profiles = state.results.filter((r) => r.origin_type === 'profile').length;
+      summary.textContent = state.results.length
+        ? (profiles ? `已解析 ${profiles} 个主页 · ${total} 个资源` : `已解析 ${state.results.length} 个作品 · ${total} 个资源`)
+        : '点击展开输入新链接';
+    }
+  }
+}
+
+function setComposerCollapsed(collapsed) {
+  state.composerCollapsed = Boolean(collapsed);
+  syncComposerLayout();
+}
 
 function syncResultPresence(force = false) {
   const hasResults = state.results.length > 0;
@@ -69,7 +116,7 @@ function updateLinkCount() {
   node.classList.toggle('over-limit', count > limit);
   node.textContent = count > limit
     ? (limit === 1 ? `已识别 ${count} 条 · 主页模式仅限 1 条` : `已识别 ${count} 条 · 仅解析前 ${limit} 条`)
-    : (count ? `已识别 ${count} 条` : '0 条链接');
+    : (count ? `已识别 ${count} 条` : '0 条');
   node.title = count > limit ? `超出单批上限 ${count - limit} 条` : '';
 }
 
@@ -77,9 +124,9 @@ function updateProfileMode() {
   const active = $('profile-mode').checked;
   $('profile-disclosure').hidden = !active;
   $('links').placeholder = active
-    ? '粘贴一段抖音主页分享文案，程序会自动提取其中的链接。'
-    : '粘贴抖音作品分享链接。每行一个，或直接粘贴整段分享内容。';
-  $('batch-note').textContent = active ? '第三方接口 · 不发送 Cookie' : `单次最多 ${state.maxBatchLinks} 个作品 · 无需登录`;
+    ? '粘贴一段抖音主页分享文案，程序会自动提取其中的链接…'
+    : '粘贴抖音分享链接或整段文案，支持批量多行…';
+  $('batch-note').textContent = active ? '第三方接口 · 不发送 Cookie' : `上限 ${state.maxBatchLinks} 条 · 无需登录`;
   if (!state.parseInProgress) $('parse').textContent = active ? '解析主页' : '解析链接';
   updateLinkCount();
 }
@@ -282,8 +329,9 @@ function renderDiagnostics(runtime = {}) {
   const button = $('diagnostics-button');
   button.classList.toggle('has-error', errors > 0);
   button.classList.toggle('has-warning', !errors && warnings > 0);
-  button.textContent = errors ? '!' : (warnings ? '•' : '✓');
-  button.title = errors ? '运行环境存在错误' : (warnings ? '运行环境有提醒' : '运行环境正常');
+  const statusLabel = errors ? `运行环境存在 ${errors} 项错误` : (warnings ? `运行环境有 ${warnings} 项提醒` : '运行环境正常');
+  const appHint = $('runtime-version').title ? ` · ${$('runtime-version').title}` : '';
+  button.title = `${statusLabel}（点击查看诊断）${appHint}`;
 }
 
 async function loadDiagnostics() {
@@ -311,21 +359,31 @@ function setBusy(value, total = 0) {
   $('parse').textContent = value ? '正在解析…' : ($('profile-mode').checked ? '解析主页' : '解析链接');
   $('parse').disabled = value;
   $('clear').disabled = value;
+  if ($('clear-compact')) $('clear-compact').disabled = value;
   $('paste').disabled = value;
   $('links').disabled = value;
   $('profile-mode').disabled = value;
   $('cancel-parse').hidden = !value;
   $('cancel-parse').disabled = false;
   $('cancel-parse').textContent = '终止解析';
+  if ($('cancel-parse-compact')) {
+    $('cancel-parse-compact').hidden = !value;
+    $('cancel-parse-compact').disabled = false;
+    $('cancel-parse-compact').textContent = '终止解析';
+  }
   $('parse-state').hidden = !value;
+  if ($('parse-state-compact')) $('parse-state-compact').hidden = !value;
   if (value) setParseProgress(0, total, '正在准备解析…');
+  syncComposerLayout();
 }
 
 function setParseProgress(completed, total, current = '') {
   const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+  const text = current || `正在解析 ${Math.min(completed + 1, total || 1)}/${total || '…'}`;
   $('parse-progress-fill').style.width = `${pct}%`;
-  const next = Math.min(completed + 1, total || 1);
-  $('parse-copy').textContent = current || `正在解析 ${next}/${total || '…'}`;
+  $('parse-copy').textContent = text;
+  if ($('parse-progress-fill-compact')) $('parse-progress-fill-compact').style.width = `${pct}%`;
+  if ($('parse-copy-compact')) $('parse-copy-compact').textContent = text;
 }
 
 /* ── 选择与统计 ─────────────────────── */
@@ -419,6 +477,7 @@ function setSelection(entries, value) {
 }
 
 function syncFilterButtons() {
+  if ($('filter-all')) $('filter-all').setAttribute('aria-pressed', state.filter === 'all');
   $('filter-video').setAttribute('aria-pressed', state.filter === 'video');
   $('filter-image').setAttribute('aria-pressed', state.filter === 'image');
   $('hide-saved').setAttribute('aria-pressed', state.hideSaved);
@@ -459,7 +518,7 @@ function mediaCard(item, group, index, opts = {}) {
       `<img class="thumb-blur" src="${src}" alt="" aria-hidden="true" loading="lazy">`
       + `<img class="thumb-main" src="${src}" alt="${image ? '图片' : '视频首帧'}预览" loading="lazy">`;
   } else {
-    thumbInner = image ? '<span class="thumb-empty">🖼</span>' : '';
+    thumbInner = image ? `<span class="thumb-empty">${IMAGE_FALLBACK_SVG}</span>` : '';
   }
   const frameClass = preview ? 'thumb-frame' : (image ? 'thumb-frame' : 'thumb-frame video-empty');
   const selected = item.selected !== false;
@@ -722,6 +781,7 @@ function render() {
   syncFilterButtons();
   updateCounter();
   syncResultPresence();
+  syncComposerLayout();
   requestAnimationFrame(syncSaveBarHeight);
 }
 
@@ -747,6 +807,7 @@ function appendSourceSections(fromIndex) {
   syncFilterButtons();
   updateCounter();
   syncResultPresence();
+  syncComposerLayout();
   requestAnimationFrame(syncSaveBarHeight);
 }
 
@@ -931,6 +992,18 @@ function bindResultsDelegation() {
     stopHoverPreview,
   });
 
+  // 记录当前悬停的任意素材卡片（含图片与视频），供空格键 QuickLook 预览使用。
+  box.addEventListener('pointerover', (event) => {
+    const card = event.target.closest('.media');
+    if (card) pointerCard = card;
+  });
+  box.addEventListener('pointerout', (event) => {
+    const card = event.target.closest('.media');
+    if (card && card === pointerCard && !card.contains(event.relatedTarget)) {
+      pointerCard = null;
+    }
+  });
+
   // 捕获阶段处理缩略图加载与降级，避免在 HTML 中写内联 onload/onerror。
   box.addEventListener('load', (event) => {
     const target = event.target;
@@ -959,7 +1032,7 @@ function bindResultsDelegation() {
     } else if (target.classList.contains('thumb-main')) {
       const fallback = document.createElement('span');
       fallback.className = 'thumb-empty';
-      fallback.textContent = '🖼';
+      fallback.innerHTML = IMAGE_FALLBACK_SVG;
       target.replaceWith(fallback);
     }
   }, true);
@@ -1034,7 +1107,7 @@ function bindResultsDelegation() {
   });
 
   box.addEventListener('keydown', (event) => {
-    if (event.key !== ' ' && event.key !== 'Enter') return;
+    if (event.key !== 'Enter') return;
     if (event.target.closest('button,input,select')) return;
     const card = event.target.closest('.media');
     if (card) { event.preventDefault(); toggleCard(card); }
@@ -1066,10 +1139,12 @@ function bindSaveBarHeight() {
 
 function clearWorkspace() {
   stopHoverPreview();
+  pointerCard = null;
   state.viewGeneration += 1;
   state.results = [];
   state.filter = 'all';
   state.hideSaved = false;
+  state.composerCollapsed = false;
   $('links').value = '';
   updateLinkCount();
   $('workspace').hidden = true;
@@ -1083,6 +1158,7 @@ function clearWorkspace() {
   notice.classList.remove('show');
   notice.textContent = '';
   syncResultPresence();
+  syncComposerLayout();
   $('links').focus();
 }
 
@@ -1095,11 +1171,14 @@ async function initialize() {
   $('history-limit-copy').textContent = `保存在本机，最多 ${state.historyLimit} 条`;
   const version = initial.version || '未知';
   const build = initial.build ? ` (${initial.build})` : '';
-  $('runtime-version').textContent = `抖音素材批量解析 · 本地保存 · v${version}${build}`;
-  $('runtime-version').title = initial.app_path ? `实际运行位置：${initial.app_path}` : '无法读取实际运行位置';
+  $('runtime-version').textContent = `v${version}`;
+  $('runtime-version').title = initial.app_path
+    ? `v${version}${build} · 实际运行位置：${initial.app_path}`
+    : `v${version}${build}`;
   renderDiagnostics(initial.runtime || {});
   updateLinkCount();
   syncResultPresence(true);
+  syncComposerLayout();
   if (window.PickerPlugin && window.PickerPlugin.init) {
     window.PickerPlugin.init(initial.plugin || null);
   }
@@ -1195,17 +1274,104 @@ document.addEventListener('click', (event) => {
   if (!$('history-popover').hidden && !event.target.closest('#history-popover,#history-button')) closeParseHistory();
   if (!$('runtime-popover').hidden && !event.target.closest('#runtime-popover,#diagnostics-button')) closeDiagnostics();
 });
+function hasOpenPopover() {
+  const pluginPopover = $('plugin-popover');
+  return Boolean(
+    !$('history-popover').hidden
+    || !$('runtime-popover').hidden
+    || (pluginPopover && !pluginPopover.hidden)
+  );
+}
+
+function isEditableElement(target) {
+  if (!target) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target.isContentEditable);
+}
+
+function triggerQuickLook() {
+  let candidate = (pointerCard && pointerCard.isConnected && pointerCard.offsetParent !== null)
+    ? pointerCard
+    : null;
+  if (!candidate && document.activeElement) {
+    const focused = document.activeElement.closest('.media');
+    if (focused && focused.offsetParent !== null) candidate = focused;
+  }
+  if (!candidate) {
+    candidate = Array.from(document.querySelectorAll('#results .media')).find((node) => node.offsetParent !== null) || null;
+  }
+  if (!candidate) return false;
+  const ref = itemAt(candidate);
+  if (!ref) return false;
+  openMediaPreview(ref.item, candidate, { group: ref.group, index: ref.index });
+  return true;
+}
+
 document.addEventListener('keydown', (event) => {
+  const mod = event.metaKey || event.ctrlKey;
   if (!$('media-preview').hidden) {
     if (event.key === 'Escape') { closeMediaPreview(); return; }
     if (event.key === 'ArrowLeft') { event.preventDefault(); stepMediaPreview(-1); return; }
     if (event.key === 'ArrowRight') { event.preventDefault(); stepMediaPreview(1); return; }
+    if (event.key === ' ') {
+      event.preventDefault();
+      const video = $('media-preview-content').querySelector('video');
+      if (video) {
+        if (video.paused) video.play().catch(() => {});
+        else video.pause();
+      } else {
+        closeMediaPreview();
+      }
+      return;
+    }
+    return;
   }
   if (event.key === 'Escape' && !$('history-popover').hidden) {
     closeParseHistory();
     $('history-button').focus();
+    return;
   }
-  if (event.key === 'Escape' && !$('runtime-popover').hidden) { closeDiagnostics(); $('diagnostics-button').focus(); }
+  if (event.key === 'Escape' && !$('runtime-popover').hidden) {
+    closeDiagnostics();
+    $('diagnostics-button').focus();
+    return;
+  }
+  if (hasOpenPopover()) return;
+
+  // Cmd/Ctrl + Enter：直接触发解析
+  if (mod && event.key === 'Enter') {
+    if (!state.parseInProgress && state.retryGroup === null && $('links').value.trim()) {
+      event.preventDefault();
+      startParseText($('links').value, $('profile-mode').checked);
+    }
+    return;
+  }
+  // Cmd/Ctrl + L：展开并聚焦链接输入区
+  if (mod && event.key.toLowerCase() === 'l') {
+    event.preventDefault();
+    setComposerCollapsed(false);
+    $('links').focus();
+    $('links').select();
+    return;
+  }
+  // Cmd/Ctrl + S：保存已选资源
+  if (mod && event.key.toLowerCase() === 's') {
+    if (!$('workspace').hidden && !state.saveInProgress && selectedValues().length > 0) {
+      event.preventDefault();
+      startSave(selectedValues());
+    }
+    return;
+  }
+  // Cmd/Ctrl + A：画布内全选当前可见素材
+  if (mod && event.key.toLowerCase() === 'a' && !isEditableElement(event.target) && !$('workspace').hidden) {
+    event.preventDefault();
+    setSelection(allItems().filter(visibleEntry), true);
+    return;
+  }
+  // Space：QuickLook 快速预览当前悬停/聚焦/首个素材
+  if (event.key === ' ' && !mod && !event.altKey && !isEditableElement(event.target) && !event.target.closest('button,a,summary') && !$('workspace').hidden) {
+    if (triggerQuickLook()) event.preventDefault();
+  }
 });
 $('media-preview-close').addEventListener('click', closeMediaPreview);
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopHoverPreview(); });
@@ -1214,11 +1380,72 @@ bindResultsDelegation();
 bindToTop();
 bindSaveBarHeight();
 $('links').addEventListener('input', updateLinkCount);
+$('links').addEventListener('paste', () => {
+  setTimeout(() => {
+    updateLinkCount();
+    const autoToggle = $('auto-parse-toggle');
+    if (
+      autoToggle
+      && autoToggle.checked
+      && !state.parseInProgress
+      && state.retryGroup === null
+      && extractInputLinks($('links').value).length > 0
+    ) {
+      startParseText($('links').value, $('profile-mode').checked);
+    }
+  }, 0);
+});
+document.addEventListener('paste', (event) => {
+  if (isEditableElement(event.target) || hasOpenPopover() || !$('media-preview').hidden) return;
+  const text = (event.clipboardData && event.clipboardData.getData('text/plain')) || '';
+  if (!extractInputLinks(text).length) return;
+  event.preventDefault();
+  setComposerCollapsed(false);
+  $('links').value = ($('links').value.trim() ? `${$('links').value}\n` : '') + text.trim();
+  updateLinkCount();
+  const autoToggle = $('auto-parse-toggle');
+  if (autoToggle && autoToggle.checked && !state.parseInProgress && state.retryGroup === null) {
+    startParseText($('links').value, $('profile-mode').checked);
+  } else {
+    $('links').focus();
+    toast('已粘贴链接，按快捷键或点击「解析链接」开始。');
+  }
+});
 $('profile-mode').addEventListener('change', updateProfileMode);
+if ($('auto-parse-toggle')) {
+  $('auto-parse-toggle').checked = readAutoParsePref();
+  $('auto-parse-toggle').addEventListener('change', (event) => {
+    const enabled = Boolean(event.target.checked);
+    writeAutoParsePref(enabled);
+    toast(enabled ? '已开启粘贴即解析。' : '已关闭粘贴即解析。');
+  });
+}
+// 适配 macOS / Windows 快捷键符号
+if (!/Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '')) {
+  document.querySelectorAll('[data-mod-key]').forEach((node) => { node.textContent = 'Ctrl'; });
+}
 updateLinkCount();
+syncComposerLayout();
 
 /* ── 顶部输入区按钮 ─────────────────── */
 $('clear').addEventListener('click', clearWorkspace);
+if ($('clear-compact')) $('clear-compact').addEventListener('click', clearWorkspace);
+if ($('collapse-composer')) {
+  $('collapse-composer').addEventListener('click', () => setComposerCollapsed(true));
+}
+if ($('expand-composer')) {
+  $('expand-composer').addEventListener('click', () => {
+    setComposerCollapsed(false);
+    $('links').focus();
+  });
+}
+if ($('composer-collapsed-bar')) {
+  $('composer-collapsed-bar').addEventListener('click', (event) => {
+    if (event.target.closest('button')) return;
+    setComposerCollapsed(false);
+    $('links').focus();
+  });
+}
 $('paste').addEventListener('click', async () => {
   try {
     const bridge = api();
@@ -1233,6 +1460,17 @@ $('paste').addEventListener('click', async () => {
     if (!text.trim()) { toast('剪贴板里没有可粘贴的文字。'); return; }
     $('links').value += ($('links').value ? '\n' : '') + text;
     updateLinkCount();
+    const autoToggle = $('auto-parse-toggle');
+    if (
+      autoToggle
+      && autoToggle.checked
+      && !state.parseInProgress
+      && state.retryGroup === null
+      && extractInputLinks($('links').value).length > 0
+    ) {
+      startParseText($('links').value, $('profile-mode').checked);
+      return;
+    }
     $('links').focus();
   } catch (error) { toast(error.message || '无法读取剪贴板，请手动粘贴。'); }
 });
@@ -1322,6 +1560,8 @@ async function startParseText(rawText, profileMode = false) {
     state.parseJobId = job.job_id;
     state.filter = 'all';
     state.hideSaved = false;
+    state.composerCollapsed = true;
+    syncComposerLayout();
     monitorParse(job.job_id, viewGeneration);
     return true;
   } catch (error) {
@@ -1359,6 +1599,7 @@ window.PickerWorkspace = {
     state.filter = 'all';
     state.hideSaved = false;
     state.results = state.results.length ? state.results.concat(valid) : valid.slice();
+    state.composerCollapsed = true;
     render();
     const workspace = $('workspace');
     if (workspace) workspace.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -1375,15 +1616,25 @@ window.PickerWorkspace = {
   },
 };
 
-$('cancel-parse').addEventListener('click', async () => {
+async function requestCancelParse() {
   if (!state.parseJobId) return;
-  const button = $('cancel-parse');
-  button.disabled = true;
-  button.textContent = '终止中…';
+  const buttons = [$('cancel-parse'), $('cancel-parse-compact')].filter(Boolean);
+  buttons.forEach((button) => {
+    button.disabled = true;
+    button.textContent = '终止中…';
+  });
   setParseProgress(0, 0, '正在终止解析…');
   try { await api().cancel_parse(state.parseJobId); }
-  catch { button.disabled = false; button.textContent = '终止解析'; toast('终止请求未送达，请再试一次。'); }
-});
+  catch {
+    buttons.forEach((button) => {
+      button.disabled = false;
+      button.textContent = '终止解析';
+    });
+    toast('终止请求未送达，请再试一次。');
+  }
+}
+$('cancel-parse').addEventListener('click', requestCancelParse);
+if ($('cancel-parse-compact')) $('cancel-parse-compact').addEventListener('click', requestCancelParse);
 
 /* ── 工具栏 ─────────────────────────── */
 $('sel-all').addEventListener('click', () => setSelection(allItems().filter(visibleEntry), true));
@@ -1394,7 +1645,13 @@ $('sel-invert').addEventListener('click', () => {
   updateCounter();
 });
 // 筛选仅切换 CSS class + 空态，不重建 DOM。
-function setFilter(next) { state.filter = state.filter === next ? 'all' : next; applyVisibility(); syncFilterButtons(); updateCounter(); }
+function setFilter(next) {
+  state.filter = next === 'all' ? 'all' : (state.filter === next ? 'all' : next);
+  applyVisibility();
+  syncFilterButtons();
+  updateCounter();
+}
+if ($('filter-all')) $('filter-all').addEventListener('click', () => setFilter('all'));
 $('filter-video').addEventListener('click', () => setFilter('video'));
 $('filter-image').addEventListener('click', () => setFilter('image'));
 $('hide-saved').addEventListener('click', () => { state.hideSaved = !state.hideSaved; applyVisibility(); syncFilterButtons(); updateCounter(); });
