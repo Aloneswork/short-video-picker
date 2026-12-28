@@ -168,7 +168,7 @@ def _schedule_dock_badge(label: str, only_when_inactive: bool = False) -> None:
     if _MAIN_TRAY is not None:
         _MAIN_TRAY.set_badge(label, only_when_inactive=only_when_inactive)
     if IS_WINDOWS:
-        if label:
+        if label and not (_MAIN_TRAY is not None and _MAIN_TRAY.is_in_background):
             _flash_taskbar()
         return
     try:

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
 import desktop
 from platform_support import IS_MACOS
-from tray_support import BackgroundTrayController, _MacOSTrayBackend
+from tray_support import BackgroundTrayController, _MacOSTrayBackend, _WindowsTrayBackend
 
 
 class _FakeTrayBackend:
@@ -235,6 +236,165 @@ class BackgroundTrayTests(unittest.TestCase):
         self.assertTrue(ctrl.ensure_ready())
         self.assertEqual(backend.ensure_visible_calls, 1)
 
+    def test_close_button_installs_tray_lazily_if_not_yet_ready(self):
+        ctrl, backend, _window, _api, prepare_close = self._make_controller()
+        # Simulate user pressing X before shown/loaded finished installing tray.
+        self.assertFalse(ctrl.enabled)
+        result = ctrl.handle_window_closing()
+        self.assertIs(result, False)
+        self.assertTrue(ctrl.enabled)
+        self.assertTrue(ctrl.is_in_background)
+        self.assertEqual(backend.hide_calls, 1)
+        prepare_close.assert_not_called()
+
+    def test_windows_tray_backend_uses_method_invoker_and_deferred_hide(self):
+        import sys
+        from types import SimpleNamespace
+
+        class _FakeEvent:
+            def __init__(self) -> None:
+                self.handlers = []
+
+            def __iadd__(self, fn):
+                self.handlers.append(fn)
+                return self
+
+        class _FakeMenuItems(list):
+            def Add(self, item):
+                self.append(item)
+
+        class _FakeMenu:
+            def __init__(self) -> None:
+                self.Items = _FakeMenuItems()
+                self.Opening = _FakeEvent()
+
+            def Dispose(self) -> None:
+                pass
+
+        class _FakeMenuItem:
+            def __init__(self, text: str) -> None:
+                self.Text = text
+                self.Enabled = True
+                self.Click = _FakeEvent()
+
+        class _FakeNotifyIcon:
+            def __init__(self) -> None:
+                self.Icon = None
+                self.Text = ""
+                self.ContextMenuStrip = None
+                self.Visible = False
+                self.MouseClick = _FakeEvent()
+                self.DoubleClick = _FakeEvent()
+
+            def Dispose(self) -> None:
+                pass
+
+        invoker_calls: list[str] = []
+        begin_invoke_queue: list = []
+
+        def _method_invoker(fn):
+            invoker_calls.append("MethodInvoker")
+            return fn
+
+        fake_winforms = SimpleNamespace(
+            MethodInvoker=_method_invoker,
+            ContextMenuStrip=_FakeMenu,
+            ToolStripMenuItem=_FakeMenuItem,
+            ToolStripSeparator=lambda: object(),
+            NotifyIcon=_FakeNotifyIcon,
+            MouseButtons=SimpleNamespace(Left="Left", Right="Right"),
+            FormWindowState=SimpleNamespace(Minimized=1, Normal=0),
+        )
+        fake_drawing = SimpleNamespace(
+            Icon=MagicMock(side_effect=OSError("missing")),
+            SystemIcons=SimpleNamespace(Application="SYSTEM_APP_ICON"),
+        )
+        fake_system = SimpleNamespace(
+            Drawing=fake_drawing,
+            Windows=SimpleNamespace(Forms=fake_winforms),
+        )
+
+        class _FakeForm:
+            InvokeRequired = True
+            Icon = None
+            WindowState = 0
+            TopMost = False
+            ShowInTaskbar = True
+
+            def __init__(self) -> None:
+                self.hide_calls = 0
+                self.show_calls = 0
+                self.activate_calls = 0
+                self.show_in_taskbar_mutations = 0
+
+            def __setattr__(self, name, value):
+                if name == "ShowInTaskbar" and "show_in_taskbar_mutations" in self.__dict__:
+                    self.__dict__["show_in_taskbar_mutations"] += 1
+                super().__setattr__(name, value)
+
+            def Invoke(self, delegate):
+                delegate()
+
+            def BeginInvoke(self, delegate):
+                begin_invoke_queue.append(delegate)
+
+            def Hide(self):
+                self.hide_calls += 1
+
+            def Show(self):
+                self.show_calls += 1
+
+            def Activate(self):
+                self.activate_calls += 1
+
+        form = _FakeForm()
+        window = SimpleNamespace(native=form)
+        show_events: list[int] = []
+        quit_events: list[int] = []
+        backend = _WindowsTrayBackend(
+            window=window,
+            icon_path=Path("/nonexistent/AppIcon.ico"),
+            on_show=lambda: show_events.append(1),
+            on_hide=lambda: None,
+            on_quit=lambda: quit_events.append(1),
+            status_provider=lambda: "收藏监控：后台监控中",
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                "System": fake_system,
+                "System.Drawing": fake_drawing,
+                "System.Windows": fake_system.Windows,
+                "System.Windows.Forms": fake_winforms,
+            },
+        ):
+            self.assertTrue(backend.install())
+            self.assertTrue(invoker_calls)
+            self.assertIsNotNone(backend._notify_icon)
+            self.assertTrue(backend._notify_icon.Visible)
+            self.assertEqual(backend._notify_icon.Icon, "SYSTEM_APP_ICON")
+
+            # Clicking X defers Form.Hide() via BeginInvoke without mutating ShowInTaskbar.
+            backend.apply_hide_to_background()
+            self.assertEqual(form.hide_calls, 0)
+            self.assertEqual(len(begin_invoke_queue), 1)
+            begin_invoke_queue.pop(0)()
+            self.assertEqual(form.hide_calls, 1)
+            self.assertEqual(form.show_in_taskbar_mutations, 0)
+            self.assertTrue(backend._notify_icon.Visible)
+
+            # Left-clicking tray icon restores window; right-click menu Quit invokes on_quit.
+            backend._notify_icon.MouseClick.handlers[0](None, SimpleNamespace(Button="Left"))
+            self.assertEqual(len(show_events), 1)
+            quit_item = backend._context_menu.Items[-1]
+            quit_item.Click.handlers[0](None, None)
+            self.assertEqual(len(quit_events), 1)
+
+            backend.apply_show_window()
+            self.assertEqual(form.show_calls, 1)
+            self.assertEqual(form.activate_calls, 1)
+            self.assertEqual(form.show_in_taskbar_mutations, 0)
+
     def test_apply_dock_badge_skips_dock_tile_while_in_background(self):
         import sys
         from types import SimpleNamespace
@@ -326,6 +486,30 @@ class BackgroundTrayTests(unittest.TestCase):
             fake_native.isMiniaturized.return_value = True
             backend._app_delegate_proxy.applicationDidBecomeActive_(None)
             self.assertEqual(len(show_calls), 2)
+
+            # Left-click restores window; right-click attaches menu and menuDidClose detaches it.
+            self.assertIsNone(backend._status_item.menu())
+            left_event = SimpleNamespace(
+                type=lambda: AppKit.NSEventTypeLeftMouseUp,
+                modifierFlags=lambda: 0,
+            )
+            with patch.object(backend, "_shared_app", return_value=SimpleNamespace(currentEvent=lambda: left_event)):
+                backend._delegate.statusBarClicked_(button)
+            self.assertEqual(len(show_calls), 3)
+
+            right_event = SimpleNamespace(
+                type=lambda: AppKit.NSEventTypeRightMouseUp,
+                modifierFlags=lambda: 0,
+            )
+            with (
+                patch.object(backend, "_shared_app", return_value=SimpleNamespace(currentEvent=lambda: right_event)),
+                patch.object(backend, "_popup_menu_on_main") as popup_mock,
+            ):
+                backend._delegate.statusBarClicked_(button)
+            popup_mock.assert_called_once()
+            backend._status_item.setMenu_(backend._menu)
+            backend._delegate.menuDidClose_(backend._menu)
+            self.assertIsNone(backend._status_item.menu())
 
             # Losing the status item is healed by ensure_visible().
             AppKit.NSStatusBar.systemStatusBar().removeStatusItem_(backend._status_item)

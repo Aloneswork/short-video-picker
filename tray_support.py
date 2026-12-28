@@ -22,6 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 import sys
 import threading
+import time
 from typing import Any
 
 from app_logging import configure_logging
@@ -71,6 +72,22 @@ def _get_macos_delegate_class() -> Any:
                 controller._refresh_menu_state()
             except Exception:
                 LOGGER.debug("macos_tray_menu_refresh_failed", exc_info=True)
+
+        def menuDidClose_(self, menu: Any) -> None:
+            controller = getattr(self, "_controller", None)
+            if controller is not None:
+                try:
+                    controller._detach_menu_on_main()
+                except Exception:
+                    LOGGER.debug("macos_tray_menu_detach_failed", exc_info=True)
+
+        def statusBarClicked_(self, sender: Any) -> None:
+            controller = getattr(self, "_controller", None)
+            if controller is not None:
+                try:
+                    controller._handle_status_bar_click()
+                except Exception:
+                    LOGGER.warning("macos_tray_click_failed", exc_info=True)
 
         def showWindow_(self, sender: Any) -> None:
             controller = getattr(self, "_controller", None)
@@ -205,6 +222,7 @@ class _MacOSTrayBackend:
         self._modal_prompt_active = False
         self._installed = False
         self._last_badge = ""
+        self._last_env_check_monotonic = 0.0
 
     @staticmethod
     def _shared_app(AppKit: Any) -> Any:
@@ -264,6 +282,13 @@ class _MacOSTrayBackend:
             delegate._controller = self
             self._delegate = delegate
 
+        if button is not None:
+            button.setTarget_(self._delegate)
+            button.setAction_("statusBarClicked:")
+            left_up = getattr(AppKit, "NSEventMaskLeftMouseUp", 1 << 2)
+            right_up = getattr(AppKit, "NSEventMaskRightMouseUp", 1 << 4)
+            button.sendActionOn_(left_up | right_up)
+
         if self._menu is None:
             menu = AppKit.NSMenu.alloc().init()
             menu.setAutoenablesItems_(False)
@@ -302,9 +327,50 @@ class _MacOSTrayBackend:
             self._hide_item = hide_item
             self._status_menu_item = status_item_row
 
-        item.setMenu_(self._menu)
+        # Keep menu detached until right-click so left-click directly restores the window.
+        item.setMenu_(None)
         self._status_item = item
         return True
+
+    def _popup_menu_on_main(self) -> None:
+        if self._status_item is None or self._menu is None:
+            return
+        self._refresh_menu_state()
+        self._status_item.setMenu_(self._menu)
+        button = self._status_item.button()
+        if button is not None:
+            button.performClick_(None)
+        else:
+            self._status_item.setMenu_(None)
+
+    def _detach_menu_on_main(self) -> None:
+        if self._status_item is not None:
+            try:
+                self._status_item.setMenu_(None)
+            except Exception:
+                pass
+
+    def _handle_status_bar_click(self) -> None:
+        try:
+            import AppKit
+        except Exception:
+            self.show_window()
+            return
+        app = self._shared_app(AppKit)
+        event = app.currentEvent() if app is not None else None
+        is_right_click = False
+        if event is not None:
+            etype = event.type()
+            right_types = {
+                getattr(AppKit, "NSEventTypeRightMouseUp", 4),
+                getattr(AppKit, "NSEventTypeRightMouseDown", 3),
+            }
+            ctrl_flag = getattr(AppKit, "NSEventModifierFlagControl", 1 << 18)
+            is_right_click = (etype in right_types) or bool(event.modifierFlags() & ctrl_flag)
+        if is_right_click:
+            self._popup_menu_on_main()
+        else:
+            self.show_window()
 
     def _install_app_delegate_and_observers_on_main(self, AppKit: Any) -> None:
         app = self._shared_app(AppKit)
@@ -479,6 +545,10 @@ class _MacOSTrayBackend:
             self._on_show()
 
     def _handle_macos_environment_change(self, reason: str) -> None:
+        now = time.monotonic()
+        if reason != "wake" and (now - self._last_env_check_monotonic) < 0.8:
+            return
+        self._last_env_check_monotonic = now
         LOGGER.info("macos_tray_environment_change reason=%s", reason)
         self.ensure_visible()
 
@@ -788,15 +858,48 @@ class _WindowsTrayBackend:
         self._in_background = False
         self._installed = False
 
-    def _invoke_ui(self, fn: Callable[[], None]) -> bool:
+    @staticmethod
+    def _ensure_winforms_loaded() -> tuple[Any, Any]:
+        try:
+            import clr
+
+            for assembly in ("System.Windows.Forms", "System.Drawing"):
+                try:
+                    clr.AddReference(assembly)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        import System.Drawing as Drawing
+        import System.Windows.Forms as WinForms
+
+        return Drawing, WinForms
+
+    @staticmethod
+    def _build_ui_delegate(WinForms: Any, fn: Callable[[], None]) -> Any:
+        # Prefer the non-generic WinForms.MethodInvoker delegate over System.Action
+        # because System.Action has 17 generic overloads in pythonnet 3.x that can
+        # raise TypeError during Form.Invoke / Form.BeginInvoke.
+        invoker = getattr(WinForms, "MethodInvoker", None)
+        if invoker is not None:
+            return invoker(fn)
+        from System import Func, Type
+
+        return Func[Type](fn)
+
+    def _invoke_ui(self, fn: Callable[[], None], *, async_call: bool = False) -> bool:
         form = getattr(self._window, "native", None)
         if form is None:
             return False
         try:
-            from System import Action
-
+            _Drawing, WinForms = self._ensure_winforms_loaded()
+            if async_call:
+                begin_invoke = getattr(form, "BeginInvoke", None)
+                if callable(begin_invoke):
+                    begin_invoke(self._build_ui_delegate(WinForms, fn))
+                    return True
             if getattr(form, "InvokeRequired", False):
-                form.Invoke(Action(fn))
+                form.Invoke(self._build_ui_delegate(WinForms, fn))
             else:
                 fn()
             return True
@@ -809,8 +912,7 @@ class _WindowsTrayBackend:
             self.ensure_visible()
             return True
         try:
-            import System.Drawing as Drawing
-            import System.Windows.Forms as WinForms
+            Drawing, WinForms = self._ensure_winforms_loaded()
         except Exception:
             LOGGER.warning("windows_tray_import_failed", exc_info=True)
             return False
@@ -851,12 +953,22 @@ class _WindowsTrayBackend:
                 menu.Opening += _on_opening
 
                 notify = WinForms.NotifyIcon()
+                icon_loaded = False
                 if self._icon_path.is_file():
-                    notify.Icon = Drawing.Icon(str(self._icon_path))
-                else:
+                    try:
+                        notify.Icon = Drawing.Icon(str(self._icon_path))
+                        icon_loaded = True
+                    except Exception:
+                        LOGGER.debug("windows_tray_icon_file_load_failed", exc_info=True)
+                if not icon_loaded:
                     form = getattr(self._window, "native", None)
                     if form is not None and getattr(form, "Icon", None) is not None:
                         notify.Icon = form.Icon
+                        icon_loaded = True
+                if not icon_loaded:
+                    sys_icons = getattr(Drawing, "SystemIcons", None)
+                    if sys_icons is not None and getattr(sys_icons, "Application", None) is not None:
+                        notify.Icon = sys_icons.Application
                 notify.Text = APP_NAME
                 notify.ContextMenuStrip = menu
 
@@ -896,28 +1008,38 @@ class _WindowsTrayBackend:
         self._in_background = True
 
         def _hide() -> None:
+            if not self._in_background:
+                return
             form = getattr(self._window, "native", None)
             if form is None:
                 return
             try:
-                form.ShowInTaskbar = False
+                # Form.Hide() removes the centered taskbar button immediately on
+                # Windows 10/11 without mutating ShowInTaskbar (which forces
+                # WinForms RecreateHandle and can break a hosted WebView2 control).
                 form.Hide()
+                if self._notify_icon is not None:
+                    self._notify_icon.Visible = True
+                LOGGER.info("windows_hide_to_background_applied")
             except Exception:
                 LOGGER.warning("windows_hide_to_background_failed", exc_info=True)
 
-        self._invoke_ui(_hide)
+        # Defer to the next WinForms message-loop tick so FormClosing finishes
+        # setting args.Cancel = True before Hide() runs.
+        self._invoke_ui(_hide, async_call=True)
 
     def apply_show_window(self) -> None:
         self._in_background = False
 
         def _show() -> None:
+            if self._in_background:
+                return
             form = getattr(self._window, "native", None)
             if form is None:
                 return
             try:
-                import System.Windows.Forms as WinForms
+                _Drawing, WinForms = self._ensure_winforms_loaded()
 
-                form.ShowInTaskbar = True
                 if form.WindowState == WinForms.FormWindowState.Minimized:
                     form.WindowState = WinForms.FormWindowState.Normal
                 form.Show()
@@ -926,6 +1048,8 @@ class _WindowsTrayBackend:
                 prev_top = bool(getattr(form, "TopMost", False))
                 form.TopMost = True
                 form.TopMost = prev_top
+                if self._notify_icon is not None:
+                    self._notify_icon.Visible = True
             except Exception:
                 LOGGER.warning("windows_show_window_failed", exc_info=True)
 
@@ -1109,7 +1233,12 @@ class BackgroundTrayController:
             enabled = self._enabled
         if allow_quit:
             return None
-        if not enabled or self._termination_checker():
+        if self._termination_checker():
+            self._prepare_close(self._window, self._api)
+            return None
+        if not enabled:
+            enabled = self.ensure_ready()
+        if not enabled:
             self._prepare_close(self._window, self._api)
             return None
         self.hide_to_background()
