@@ -401,8 +401,16 @@ class PublicBrowser:
                 ) or bool(network_videos)
                 # A /video/ page paints its poster before the player requests
                 # the MP4. Do not stop on that poster and misclassify it as a
-                # standalone image resource.
-                dom_media = page_matches and (visible_videos if expects_video else (visible_images or visible_videos))
+                # standalone image resource. Similarly, for /note/ and /slides/
+                # pages, wait until the document finishes loading if only static
+                # <img> nodes have appeared so embedded Live Photo scripts are
+                # not missed mid-stream.
+                doc_complete = str(page.get("readyState") or "").lower() == "complete"
+                dom_media = page_matches and (
+                    visible_videos
+                    if expects_video
+                    else (visible_videos or (visible_images and doc_complete))
+                )
                 challenge_seen = challenge_seen or bool(page.get("challenge"))
                 if page.get("unavailable") or embedded_detail or dom_media:
                     break
@@ -1152,6 +1160,8 @@ def enrich_previews_and_duplicates(items: list[MediaItem], debug: list[str]) -> 
         return ""
 
     for position, video_index in enumerate(video_indexes):
+        if items[video_index].relationship_note:
+            continue
         key_a = _video_stream_key(items[video_index].media_url)
         for other_index in video_indexes[:position]:
             if other_index in remove_indexes:

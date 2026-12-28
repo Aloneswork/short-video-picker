@@ -12,7 +12,7 @@
   </p>
 </div>
 
-> 当前发行版：**v2.12.2（Build 51）** · 完整版本更新说明见 [RELEASE_NOTES.md](RELEASE_NOTES.md)
+> 当前发行版：**v2.12.3（Build 52）** · 完整版本更新说明见 [RELEASE_NOTES.md](RELEASE_NOTES.md)
 
 ![主界面：粘贴公开抖音分享内容并解析](assets/screenshots/main-window.png)
 
@@ -52,14 +52,14 @@
 
 | 平台 | 运行要求 | 获取方式 |
 | --- | --- | --- |
-| **Windows 10 / 11（x64）** | 系统 WebView2 Runtime + Microsoft Edge | [GitHub Releases](https://github.com/Aloneswork/short-video-picker/releases/latest) 直接下载 `short-video-picker-v2.12.2-windows-x64.zip`（内置 Python 3.13、Pillow、pywebview 与 `ffmpeg.exe`） |
-| **macOS 12+（Apple Silicon / arm64）** | 系统 WebKit + Microsoft Edge（可选安装 `ffmpeg`） | 与 Windows 共用同一份源码，使用 `./build_macos_app.sh` 本地构建 `视频资源整理.app` 与 `视频资源整理-v2.12.2-macOS-arm64.zip` |
+| **Windows 10 / 11（x64）** | 系统 WebView2 Runtime + Microsoft Edge | [GitHub Releases](https://github.com/Aloneswork/short-video-picker/releases/latest) 直接下载 `short-video-picker-v2.12.3-windows-x64.zip`（内置 Python 3.13、Pillow、pywebview 与 `ffmpeg.exe`） |
+| **macOS 12+（Apple Silicon / arm64）** | 系统 WebKit + Microsoft Edge（可选安装 `ffmpeg`） | 与 Windows 共用同一份源码，使用 `./build_macos_app.sh` 本地构建 `视频资源整理.app` 与 `视频资源整理-v2.12.3-macOS-arm64.zip` |
 
 ### Windows x64 安装说明
-1. 从 [GitHub Releases](https://github.com/Aloneswork/short-video-picker/releases/latest) 下载 `short-video-picker-v2.12.2-windows-x64.zip` 与 `SHA256SUMS.txt`。
+1. 从 [GitHub Releases](https://github.com/Aloneswork/short-video-picker/releases/latest) 下载 `short-video-picker-v2.12.3-windows-x64.zip` 与 `SHA256SUMS.txt`。
 2. （推荐）在 PowerShell 中核对校验值：
    ```powershell
-   Get-FileHash .\short-video-picker-v2.12.2-windows-x64.zip -Algorithm SHA256
+   Get-FileHash .\short-video-picker-v2.12.3-windows-x64.zip -Algorithm SHA256
    ```
 3. 解压后双击目录内的 `视频资源整理.exe` 即可运行，无需预先安装 Python 或 ffmpeg。
 4. Windows 发行包未做商业代码签名，首次启动如遇 SmartScreen 提示，核对来源与校验值后选择「更多信息 → 仍要运行」即可。
@@ -159,12 +159,12 @@ python scripts/sync_release_metadata.py --check
 ```
 
 ### 构建自包含发行包
-- **Windows x64**（输出 `dist.nosync\视频资源整理\`、`short-video-picker-v2.12.2-windows-x64.zip` 与 `SHA256SUMS.txt`）：
+- **Windows x64**（输出 `dist.nosync\视频资源整理\`、`short-video-picker-v2.12.3-windows-x64.zip` 与 `SHA256SUMS.txt`）：
   ```powershell
   .\build_windows_app.cmd
   ```
   > 如不希望内置 GPL 版 `ffmpeg.exe`，可使用 `.\build_windows_app.ps1 -SkipFfmpeg`。
-- **macOS arm64**（输出 `dist.nosync/视频资源整理.app` 与 `视频资源整理-v2.12.2-macOS-arm64.zip`）：
+- **macOS arm64**（输出 `dist.nosync/视频资源整理.app` 与 `视频资源整理-v2.12.3-macOS-arm64.zip`）：
   ```sh
   PYTHON_BIN="$PWD/.venv/bin/python" ./build_macos_app.sh
   ```

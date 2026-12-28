@@ -90,6 +90,29 @@ def _is_direct_douyin_work_url(link: str) -> bool:
     return False
 
 
+def _is_douyin_image_or_slides_url(*urls: str) -> bool:
+    """Return True for /slides/ or /note/ routes that may contain Live Photos.
+
+    Douyin's mobile SSR share HTML (iesdouyin.com/share/note/<id>/) strips the
+    per-image Live Photo video stream and only exposes static cover JPEGs.
+    """
+    for candidate in urls:
+        parsed = urlparse(str(candidate or ""))
+        hostname = (parsed.hostname or "").lower()
+        if "douyin.com" not in hostname:
+            continue
+        if re.search(r"/(?:slides|note)/\d+", parsed.path):
+            return True
+    return False
+
+
+def _is_static_image_only_result(result: ParseResult | None) -> bool:
+    """Return True when a fallback result contains only static image items."""
+    if result is None or not result.items:
+        return False
+    return all(item.kind == "image" for item in result.items)
+
+
 def serialise(result) -> dict[str, Any]:
     return {
         "source_url": result.source_url,
@@ -364,16 +387,22 @@ def parse_payload(
 
     def parse_work(link: str, page_url: str):
         nonlocal browser
+        share_image_fallback: ParseResult | None = None
         try:
             if extract_douyin_item_id(f"{link} {page_url}"):
-                # Prefer Douyin's official, server-rendered public share route.
-                # Recent works may be absent from a long-lived desktop page
-                # session even though this anonymous route already exposes the
-                # exact item. Edge remains the fallback for unsupported pages.
-                public_result = parse_douyin_share_fallback(link, page_url)
-                if public_result is not None:
-                    queue_preview(public_result)
-                    return public_result
+                # Prefer Douyin's official SSR share route for regular /video/
+                # links. However, /slides/ and /note/ routes may contain Live
+                # Photos whose video streams are stripped from the mobile SSR
+                # HTML (iesdouyin.com/share/note/<id>/), so let Edge read the
+                # full embedded payload first and keep the SSR route as fallback.
+                if not _is_douyin_image_or_slides_url(link, page_url):
+                    public_result = parse_douyin_share_fallback(link, page_url)
+                    if public_result is not None:
+                        if _is_static_image_only_result(public_result):
+                            share_image_fallback = public_result
+                        else:
+                            queue_preview(public_result)
+                            return public_result
                 result = ensure_browser().parse_douyin(link, page_url)
                 if result.error_code in RETRY_WITH_FRESH_BROWSER:
                     first_code = result.error_code
@@ -381,13 +410,15 @@ def parse_payload(
                     result.debug.insert(0, f"首次解析返回 {first_code}，已使用全新临时会话自动重试一次。")
                     if result.error_code in PUBLIC_SHARE_FALLBACK:
                         second_result = result
-                        fallback = parse_douyin_share_fallback(link, page_url)
+                        fallback = share_image_fallback or parse_douyin_share_fallback(link, page_url)
                         if fallback is not None:
                             result = fallback
                             result.debug.insert(
                                 0,
                                 f"新会话仍返回 {second_result.error_code}，官方公开分享页复查成功。",
                             )
+                elif not result.items and share_image_fallback is not None:
+                    result = share_image_fallback
                 # A confirmed unavailable page can leave the anonymous session
                 # in a stalled/loading state. Do not let that state contaminate
                 # the next valid work in the batch. Successful works still reuse
@@ -402,7 +433,7 @@ def parse_payload(
         except Exception as exc:  # noqa: BLE001 - one bad link must not block a batch.
             text = str(exc)
             if extract_douyin_item_id(f"{link} {page_url}"):
-                fallback = parse_douyin_share_fallback(link, page_url)
+                fallback = share_image_fallback or parse_douyin_share_fallback(link, page_url)
                 if fallback is not None:
                     fallback.debug.insert(
                         0,

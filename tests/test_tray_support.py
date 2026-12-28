@@ -450,10 +450,13 @@ class BackgroundTrayTests(unittest.TestCase):
         try:
             self.assertTrue(backend.install())
             self.assertIsNotNone(backend._status_item)
+            self.assertEqual(backend._status_item.autosaveName(), "ShortVideoPickerStatusItem")
+            self.assertTrue(backend._status_item.isVisible())
             self.assertIs(app.delegate(), backend._app_delegate_proxy)
             button = backend._status_item.button()
             self.assertIsNotNone(button)
             self.assertIsNotNone(button.image())
+            self.assertEqual(button.image().size().width, 18.0)
             backend._refresh_menu_state()
             self.assertEqual(backend._status_menu_item.title(), "收藏监控：后台监控中")
             backend.set_badge("2")

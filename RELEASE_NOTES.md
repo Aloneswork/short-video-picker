@@ -1,4 +1,4 @@
-# 视频资源整理 v2.12.2（Build 51）
+# 视频资源整理 v2.12.3（Build 52）
 
 发布日期：2026-12-17
 
@@ -6,7 +6,7 @@
 
 ## 支持平台
 
-- **Windows 10 / 11（x64）**：提供开箱即用的自包含压缩包 `short-video-picker-v2.12.2-windows-x64.zip`（内置 Python 3.13 运行时、Pillow、pywebview 与 `ffmpeg.exe`，无需预装 Python 或 ffmpeg；界面基于系统 WebView2 Runtime，复杂作品页与插件扫描基于 Microsoft Edge）。
+- **Windows 10 / 11（x64）**：提供开箱即用的自包含压缩包 `short-video-picker-v2.12.3-windows-x64.zip`（内置 Python 3.13 运行时、Pillow、pywebview 与 `ffmpeg.exe`，无需预装 Python 或 ffmpeg；界面基于系统 WebView2 Runtime，复杂作品页与插件扫描基于 Microsoft Edge）。
 - **macOS 12+（Apple Silicon / arm64）**：由同一份源码维护（WebKit / PyObjC 后端与 `build_macos_app.sh` 均保持同步），可在 Mac 上直接从源码构建 `视频资源整理.app`。
 
 ## 本次主要更新（自 v2.8.6 以来）
@@ -29,6 +29,9 @@
   - 将 `www.douyin.com/slides/<id>` 统一规范为官方可解析路由 `https://www.iesdouyin.com/share/slides/<id>/`，解决 `DY-PAGE-SHELL` 长时间超时失败问题。
 
 ### 2. Windows x64 / macOS 双端同步与主程序增强
+- **修复 Live 图（`/slides/` 与 `/note/`）动态视频被降级为静态图 + 修复 macOS 收起后台后状态栏图标消失（v2.12.3 Build 52）**：
+  - 抖音移动分享页（`iesdouyin.com/share/note/<id>/`）的 SSR 数据会剥离 Live 图每条图片的动态视频流仅返回静态封面图；新版对 `/slides/` 与 `/note/` 链接优先使用本地 Edge 解析完整内嵌详情（移动分享页仅在 Edge 失败时兜底），同时要求图文页在脚本加载完成后再结束轮询并对带 `Live 图动态视频` 标记的条目跳过视觉指纹去重，确保多条 Live 图完整保留全部动态视频。
+  - 修复 macOS 收起后台时调用 `NSApp.hide_(None)` 使进程滞留 `isHidden=True` 导致 `NSStatusItem` 状态栏图标在 `Accessory` 模式下消失的问题，改为 `deactivate()` + `Accessory` 并在切换后二次校验可见性；状态栏图标预缩放为 36×36（@2x Retina，18pt）并设置固定 `autosaveName`（兼容 Thaw 等菜单栏管理工具记住固定显示位置），右键改用原生 `popUpMenuPositioningItem` 弹出菜单。
 - **原生后台运行与右上角/系统托盘常驻（双端通用，Build 51 强化）**：点击窗口关闭按钮（macOS 左上角 `×` / Windows 右上角 `×`）自动收起到后台静默运行且不在前台挂起（macOS 切为 Accessory 模式隐藏 Dock 并在屏幕右上角菜单栏常驻图标，Windows 隐藏居中任务栏图标并在右下角系统托盘常驻图标），直到在状态栏/托盘图标上右键选择「退出程序」（未保存结果或活跃任务弹窗确认）；点击最小化按钮（`-`）保持系统默认前台最小化到 Dock / 任务栏；双端均支持左键状态栏/托盘图标直接唤出主窗口、右键弹出菜单（显示主窗口 / 收起到后台 / 监控状态 / 退出程序）。Build 51 修复 Windows WinForms `MethodInvoker` 跨线程调用与 `FormClosing` 异步隐藏（避免 `ShowInTaskbar` 触发句柄重建导致托盘不可用或 WebView2 异常），并统一 macOS 状态栏图标左键唤窗/右键菜单交互与屏幕变化事件防抖。
 - **全链路可靠性与筛选体验升级（Build 49）**：
   - 修复长文件名截断丢序号导致的并发下载同名覆盖、断点续传 `Content-Range` 与错误网页响应校验、连续解析旧卡片 DOM 索引碰撞、解析中载入预解析锁死界面、同封面不同 Live 流被视觉指纹误去重，以及 CI/构建脚本 `node --check` 多参数漏检问题；
@@ -42,11 +45,11 @@
 
 - Python 回归测试 **136 passed, 7 skipped**（macOS，覆盖核心解析、并发安全命名、断点续传范围与载荷校验、安全防护、80 并发缩略图压测、视频首帧兜底、Live 去重保护、主页作者一致性、双端登录 Cookie 落盘与 30 秒保留确认、基点熔断、退登全清、解析后取消收藏、原生后台与托盘常驻、筛选历史及收藏监控插件全流程）。
 - 前端检查：逐文件 `node --check`（`app-core.js` / `app.js` / `plugin.js`）与 `node --test tests/test_hover_preview.mjs tests/test_selection_stream.mjs` 全部通过。
-- macOS（Build 51）自包含产物已通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告）；Windows x64 源码与 CI 已同步。
+- macOS（Build 52）自包含产物已通过 `--runtime-probe`、`--loopback-probe` 与 `--parser-assistant` 真实往返自检（0 警告）；Windows x64 源码与 CI 已同步。
 
 ## 发行与校验说明
 
-- Windows 发行包：`short-video-picker-v2.12.2-windows-x64.zip`（57,030,975 字节）
+- Windows 发行包：`short-video-picker-v2.12.3-windows-x64.zip`（57,030,975 字节）
 - SHA-256：`aaf871ce65c8534dc62c3b574facb7363bff0333dcaca7398af9c854bedc2523`
-- 校验命令（PowerShell）：`Get-FileHash .\short-video-picker-v2.12.2-windows-x64.zip -Algorithm SHA256`（与附件 `SHA256SUMS.txt` 比对）。
+- 校验命令（PowerShell）：`Get-FileHash .\short-video-picker-v2.12.3-windows-x64.zip -Algorithm SHA256`（与附件 `SHA256SUMS.txt` 比对）。
 - Windows 包未做代码签名，首次运行可能触发 SmartScreen 提示，核对来源与 SHA-256 后选择「更多信息 → 仍要运行」即可。

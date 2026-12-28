@@ -247,6 +247,11 @@ class _MacOSTrayBackend:
 
         status_bar = AppKit.NSStatusBar.systemStatusBar()
         item = status_bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
+        if hasattr(item, "setAutosaveName_"):
+            try:
+                item.setAutosaveName_("ShortVideoPickerStatusItem")
+            except Exception:
+                pass
         if hasattr(item, "setBehavior_"):
             try:
                 item.setBehavior_(0)
@@ -262,10 +267,8 @@ class _MacOSTrayBackend:
         if button is not None:
             image = self._icon_image
             if image is None and self._icon_path.is_file():
-                image = AppKit.NSImage.alloc().initWithContentsOfFile_(str(self._icon_path))
+                image = self._load_scaled_tray_image(AppKit)
                 if image is not None:
-                    image.setSize_(AppKit.NSMakeSize(18.0, 18.0))
-                    image.setTemplate_(False)
                     self._icon_image = image
             if image is not None:
                 button.setImage_(image)
@@ -332,13 +335,50 @@ class _MacOSTrayBackend:
         self._status_item = item
         return True
 
+    def _load_scaled_tray_image(self, AppKit: Any) -> Any:
+        """Load a crisp 36x36 (@2x Retina, 18pt) NSImage for the macOS menu bar."""
+        image = None
+        try:
+            from io import BytesIO
+            from PIL import Image
+            import Foundation
+
+            with Image.open(self._icon_path) as raw:
+                rgba = raw.convert("RGBA")
+                resized = rgba.resize((36, 36), Image.Resampling.LANCZOS)
+                buf = BytesIO()
+                resized.save(buf, format="PNG")
+                png_bytes = buf.getvalue()
+            ns_data = Foundation.NSData.dataWithBytes_length_(png_bytes, len(png_bytes))
+            image = AppKit.NSImage.alloc().initWithData_(ns_data)
+        except Exception:
+            image = None
+        if image is None:
+            try:
+                image = AppKit.NSImage.alloc().initWithContentsOfFile_(str(self._icon_path))
+            except Exception:
+                image = None
+        if image is not None:
+            image.setSize_(AppKit.NSMakeSize(18.0, 18.0))
+            image.setTemplate_(False)
+        return image
+
     def _popup_menu_on_main(self) -> None:
         if self._status_item is None or self._menu is None:
             return
         self._refresh_menu_state()
-        self._status_item.setMenu_(self._menu)
         button = self._status_item.button()
         if button is not None:
+            try:
+                import AppKit
+
+                if self._menu.respondsToSelector_("popUpMenuPositioningItem:atLocation:inView:"):
+                    point = AppKit.NSMakePoint(0.0, button.bounds().size.height + 4.0)
+                    self._menu.popUpMenuPositioningItem_atLocation_inView_(None, point, button)
+                    return
+            except Exception:
+                LOGGER.debug("macos_tray_popup_fallback", exc_info=True)
+            self._status_item.setMenu_(self._menu)
             button.performClick_(None)
         else:
             self._status_item.setMenu_(None)
@@ -437,6 +477,9 @@ class _MacOSTrayBackend:
             if hasattr(self._status_item, "isVisible") and not self._status_item.isVisible():
                 LOGGER.info("macos_tray_status_item_reasserting_visible")
                 self._status_item.setVisible_(True)
+                if not self._status_item.isVisible():
+                    LOGGER.info("macos_tray_status_item_recreating reason=still_hidden")
+                    self._create_status_item_on_main(AppKit)
             elif hasattr(self._status_item, "setVisible_"):
                 self._status_item.setVisible_(True)
         except Exception:
@@ -579,19 +622,22 @@ class _MacOSTrayBackend:
 
         accessory = getattr(AppKit, "NSApplicationActivationPolicyAccessory", 1)
 
-        def _retry_accessory() -> None:
+        def _post_hide_verify() -> None:
             if not self._in_background:
                 return
             try:
                 app = self._shared_app(AppKit)
-                if app is not None and app.activationPolicy() != accessory:
-                    app.hide_(None)
-                    ok = bool(app.setActivationPolicy_(accessory))
-                    LOGGER.info(
-                        "macos_hide_policy_retry ok=%s policy=%s",
-                        ok,
-                        app.activationPolicy(),
-                    )
+                if app is not None:
+                    if hasattr(app, "isHidden") and app.isHidden():
+                        app.unhideWithoutActivation()
+                    if app.activationPolicy() != accessory:
+                        app.deactivate()
+                        ok = bool(app.setActivationPolicy_(accessory))
+                        LOGGER.info(
+                            "macos_hide_policy_retry ok=%s policy=%s",
+                            ok,
+                            app.activationPolicy(),
+                        )
                 self._ensure_status_item_visible_on_main(AppKit)
             except Exception:
                 LOGGER.debug("macos_hide_policy_retry_failed", exc_info=True)
@@ -608,17 +654,21 @@ class _MacOSTrayBackend:
                     ns_window.orderOut_(None)
                 app = self._shared_app(AppKit)
                 if app is not None:
-                    app.hide_(None)
+                    # Do NOT call app.hide_(None): on macOS 26/27 leaving
+                    # NSApp in isHidden=True while switching to Accessory
+                    # suppresses the NSStatusItem in the menu bar.
+                    app.deactivate()
                     ok = bool(app.setActivationPolicy_(accessory))
+                    if hasattr(app, "isHidden") and app.isHidden():
+                        app.unhideWithoutActivation()
                     policy = app.activationPolicy()
                     LOGGER.info(
                         "macos_hide_to_background_applied ok=%s policy=%s",
                         ok,
                         policy,
                     )
-                    if not ok or policy != accessory:
-                        AppHelper.callLater(0.15, _retry_accessory)
                 self._ensure_status_item_visible_on_main(AppKit)
+                AppHelper.callLater(0.15, _post_hide_verify)
             except Exception:
                 LOGGER.warning("macos_hide_to_background_failed", exc_info=True)
             finally:

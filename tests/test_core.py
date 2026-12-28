@@ -2401,5 +2401,63 @@ class PlatformSupportTests(unittest.TestCase):
             finally:
                 api.close()
 
+    def test_slides_and_note_links_prefer_edge_to_preserve_live_photo_videos(self):
+        slides_url = "https://www.iesdouyin.com/share/slides/7722875846806208249/"
+        browser_calls: list[str] = []
+
+        class FakeBrowser:
+            def start(self):
+                pass
+
+            def close(self):
+                pass
+
+            def parse_douyin(self, source_url, page_url=""):
+                browser_calls.append(source_url)
+                return ParseResult(
+                    source_url,
+                    page_url or source_url,
+                    "三条 Live 图",
+                    [
+                        MediaItem(source_url, page_url or source_url, "https://v.douyinvod.com/a", "video", relationship_note="Live 图动态视频"),
+                        MediaItem(source_url, page_url or source_url, "https://v.douyinvod.com/b", "video", relationship_note="Live 图动态视频"),
+                        MediaItem(source_url, page_url or source_url, "https://v.douyinvod.com/c", "video", relationship_note="Live 图动态视频"),
+                    ],
+                )
+
+        # Even if mobile SSR fallback would have downgraded to static JPEGs,
+        # slides/note links must go through Edge first so Live videos are kept.
+        static_only = ParseResult(
+            slides_url,
+            slides_url,
+            "降级静态图",
+            [MediaItem(slides_url, slides_url, "https://p.douyinpic.com/1.jpeg", "image")],
+        )
+        with (
+            patch.object(parser_assistant, "PublicBrowser", FakeBrowser),
+            patch.object(parser_assistant, "parse_douyin_share_fallback", return_value=static_only) as fallback_mock,
+            patch.object(parser_assistant, "enrich_previews_and_duplicates", return_value=None),
+        ):
+            result = parser_assistant.parse_payload({"links": [slides_url]})
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(browser_calls, [slides_url])
+        fallback_mock.assert_not_called()
+        items = result["results"][0]["items"]
+        self.assertEqual(len(items), 3)
+        self.assertTrue(all(it["kind"] == "video" for it in items))
+
+    def test_live_photo_items_are_not_removed_by_visual_hash_dedup(self):
+        from public_browser import enrich_previews_and_duplicates
+
+        items = [
+            MediaItem("s", "p", "https://v.douyinvod.com/play", "video", preview_url="https://p.douyinpic.com/same.jpeg", relationship_note="Live 图动态视频"),
+            MediaItem("s", "p", "https://v.douyinvod.com/play2", "video", preview_url="https://p.douyinpic.com/same.jpeg", relationship_note="Live 图动态视频"),
+        ]
+        debug: list[str] = []
+        with patch("public_browser._image_preview_and_hash", return_value=("preview://1", 0xABCD)):
+            enrich_previews_and_duplicates(items, debug)
+        self.assertEqual(len(items), 2)
+
 if __name__ == "__main__":
     unittest.main()
